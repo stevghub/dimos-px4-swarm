@@ -22,6 +22,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from pymavlink import mavutil
+
 from . import geo
 from .altitude_layers import stacked
 from .behaviors.base import Behavior, Hold, Target
@@ -126,6 +128,8 @@ class Fleet:
             self.home = [self.position(i)[:2] for i in range(self.count)]
         for link in self.links:
             link.request_home()
+            # Fix quality and satellite count are not always streamed on this link; ask for them.
+            link.request_message(mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, 1.0)
         ids = ", ".join(f"{link.name} = system {link.target_system}" for link in self.links)
         return True, f"Connected to {self.count} drones ({ids})."
 
@@ -145,6 +149,30 @@ class Fleet:
             return 0.0, 0.0, s.rel_alt
         north, east = geo.to_north_east(s.lat, s.lon, self.origin[0], self.origin[1])
         return north, east, s.rel_alt
+
+    def gps(self, i: int) -> tuple[float, float, float | None] | None:
+        """Drone `i`'s GPS location: (latitude, longitude, metres above sea level), or None before a fix."""
+        s = self.links[i].state
+        if s.lat is None or s.lon is None:
+            return None
+        return s.lat, s.lon, s.amsl_alt
+
+    def to_north_east(self, lat: float, lon: float) -> tuple[float, float]:
+        """A GPS coordinate -> metres north and east of the swarm origin."""
+        if self.origin is None:
+            raise RuntimeError("The swarm origin is not set yet (not connected).")
+        return geo.to_north_east(lat, lon, self.origin[0], self.origin[1])
+
+    def to_lat_lon(self, north: float, east: float) -> tuple[float, float]:
+        """Metres north and east of the swarm origin -> a GPS coordinate."""
+        if self.origin is None:
+            raise RuntimeError("The swarm origin is not set yet (not connected).")
+        return geo.to_lat_lon(north, east, self.origin[0], self.origin[1])
+
+    def center(self) -> tuple[float, float]:
+        """The middle of the group, north/east, from where the drones really are."""
+        points = [self.position(i)[:2] for i in range(self.count)]
+        return sum(p[0] for p in points) / self.count, sum(p[1] for p in points) / self.count
 
     def velocity(self, i: int) -> tuple[float, float]:
         s = self.links[i].state
@@ -207,17 +235,23 @@ class Fleet:
     def settled(self, horizontal: float = 0.5, vertical: float = 0.5, yaw: float = 15.0) -> bool:
         """True when every drone has stopped being moved and is sitting on its target.
 
-        Two things must hold for each drone: its reference has finished walking
-        to the target, and the drone itself is within tolerance of it.
+        Three things must hold for each drone: its reference has finished walking
+        to the target, the target and the drone are both at rest, and the drone
+        is within tolerance of the target.
         """
         with self._lock:
             targets = list(self._last_targets)
             refs = [(r.north, r.east, r.alt) for r in self.refs]
-        if not targets:
+            moving = self.behavior is not None and not self.behavior.at_rest()
+        if not targets or moving:
             return False
         for i, tgt in enumerate(targets):
             ref_north, ref_east, ref_alt = refs[i]
             if math.hypot(tgt.north - ref_north, tgt.east - ref_east) > 0.2 or abs(tgt.alt - ref_alt) > 0.2:
+                return False
+            # A target that is itself travelling (a formation in transit, an orbit) is not "arrived",
+            # and neither is a drone that is still coasting.
+            if math.hypot(tgt.vel_north, tgt.vel_east) > 0.3 or math.hypot(*self.velocity(i)) > 0.4:
                 return False
             north, east, alt = self.position(i)
             if math.hypot(tgt.north - north, tgt.east - east) > horizontal or abs(tgt.alt - alt) > vertical:
@@ -236,24 +270,66 @@ class Fleet:
             time.sleep(0.1)
         return False
 
+    def activity(self) -> str:
+        """One line on what the fleet is doing right now."""
+        if self.behavior is not None:
+            return self.behavior.describe()
+        if any(self.airborne(i) for i in range(self.count)):
+            return "landing"   # no behaviour, but not down yet: PX4 is bringing them in
+        return "none (on the ground)"
+
     def status_text(self) -> str:
         lines = []
         for i, link in enumerate(self.links):
             s = link.state
             north, east, alt = self.position(i)
             battery = f", battery {s.battery_pct}%" if s.battery_pct >= 0 else ""
+            where = f", GPS {geo.format_lat_lon(s.lat, s.lon)}" if s.lat is not None and s.lon is not None else ""
             lines.append(
                 f"{link.name}: {north:+.1f} m north, {east:+.1f} m east, altitude {alt:.1f} m, "
-                f"heading {s.heading:.0f}, mode {s.mode_name}, {'armed' if s.armed else 'disarmed'}{battery}"
+                f"heading {s.heading:.0f}, mode {s.mode_name}, {'armed' if s.armed else 'disarmed'}{battery}{where}"
             )
         pair = self.closest_pair()
         if pair is not None:
             i, j, h, v = pair
             lines.append(f"closest pair: drones {i + 1} and {j + 1}, {h:.1f} m apart horizontally, {v:.1f} m vertically")
-        lines.append(f"behaviour: {self.behavior.describe() if self.behavior else 'none (on the ground)'}")
+        lines.append(f"behaviour: {self.activity()}")
         lines.append("altitude layers: " + ", ".join(f"{a:g} m" for a in self.altitudes))
         if self.events:
             lines.append("recent events: " + " | ".join(self.events[-3:]))
+        return "\n".join(lines)
+
+    def gps_text(self) -> str:
+        """Every drone's GPS location and how good its fix is, plus the swarm origin and centre."""
+        lines = []
+        for i, link in enumerate(self.links):
+            s = link.state
+            if s.lat is None or s.lon is None:
+                lines.append(f"{link.name}: no GPS position yet")
+                continue
+            parts = [f"{link.name}: {geo.format_lat_lon(s.lat, s.lon)}"]
+            if s.amsl_alt is not None:
+                parts.append(f"{s.amsl_alt:.1f} m above sea level ({s.rel_alt:.1f} m above takeoff)")
+            fix = s.gps_fix_name
+            if s.satellites >= 0:
+                fix += f", {s.satellites} satellites"
+            if s.gps_accuracy is not None:
+                fix += f", accuracy about {s.gps_accuracy:.1f} m"
+            parts.append(f"fix: {fix}")
+            if self.origin is not None:
+                north, east, _ = self.position(i)
+                home_north, home_east = self.home[i]
+                dist = geo.distance(north, east, home_north, home_east)
+                if dist >= 1.0:
+                    parts.append(
+                        f"{dist:.0f} m from its takeoff point, bearing {geo.bearing_deg(home_north, home_east, north, east):.0f}"
+                    )
+                else:
+                    parts.append("at its takeoff point")
+            lines.append("; ".join(parts))
+        if self.origin is not None:
+            lines.append(f"swarm origin (drone 1's start): {geo.format_lat_lon(*self.origin)}")
+            lines.append(f"swarm centre now: {geo.format_lat_lon(*self.to_lat_lon(*self.center()))}")
         return "\n".join(lines)
 
     # ---- changing what the fleet does ----------------------------------------
@@ -263,6 +339,31 @@ class Fleet:
             behavior.start(self)
             self.behavior = behavior
             self._last_targets = behavior.targets(self, 0.0)
+
+    def go_to(self, north: float, east: float) -> str:
+        """Send the group to a point in the shared frame. Returns a short description of what moves.
+
+        In a formation the formation's centre goes there. In follow-the-leader
+        the leader goes there and the rest trail. Doing anything else (holding,
+        orbiting), the drones first form a vee where they are, then go.
+        """
+        from .behaviors.follow_leader import FollowLeader
+        from .behaviors.formation import Formation
+
+        with self._lock:
+            behavior = self.behavior
+            if isinstance(behavior, FollowLeader):
+                behavior.lead_to(north, east)
+                return f"drone {behavior.leader + 1} leading the others"
+            if not isinstance(behavior, Formation):
+                behavior = Formation("vee", 6.0, heading=geo.bearing_deg(*self.center(), north, east))
+                self.set_behavior(behavior)
+            behavior.move_to(north, east)
+            return f"the '{behavior.shape}' formation"
+
+    def go_to_gps(self, lat: float, lon: float) -> str:
+        """Send the group to a GPS coordinate."""
+        return self.go_to(*self.to_north_east(lat, lon))
 
     def set_altitudes(self, altitudes: list[float]) -> None:
         with self._lock:
@@ -280,6 +381,10 @@ class Fleet:
         stale = [link.name for link in self.links if link.state.position_age() > 2.0]
         if stale:
             return False, f"No fresh position from {', '.join(stale)}."
+        # Everything this swarm does is navigated by GPS, so do not leave the ground without a real fix.
+        weak = [f"{link.name} ({link.state.gps_fix_name})" for link in self.links if not link.state.gps_ok]
+        if weak:
+            return False, f"GPS fix not good enough to fly: {', '.join(weak)}. A 3D fix is needed."
         if altitudes is not None:
             self.set_altitudes(altitudes)
 
@@ -324,9 +429,16 @@ class Fleet:
         return False, "Takeoff timed out before every drone reached its altitude."
 
     def land(self, timeout: float = 90.0) -> tuple[bool, str]:
-        """Land every drone where it is."""
+        """Land every drone where it is. A drone whose link is dead is reported, not waited for."""
         problems = []
+        lost = []
         for i, link in enumerate(self.links):
+            if link.state.position_age() > 3.0:
+                # Nothing we send will reach it; PX4's own failsafe is what lands this one.
+                lost.append(i)
+                self.refs[i].streaming = False
+                problems.append(f"{link.name}: link lost, could not be commanded")
+                continue
             if not link.state.armed:
                 self.refs[i].streaming = False
                 continue
@@ -337,17 +449,20 @@ class Fleet:
                 self.refs[i].streaming = False
             else:
                 problems.append(f"{link.name}: {why}")
-        if problems:
-            return False, "; ".join(problems)
         with self._lock:
             self.behavior = None
             self._last_targets = []
         deadline = time.monotonic() + timeout
+        reachable = [link for i, link in enumerate(self.links) if i not in lost]
         while time.monotonic() < deadline:
-            if not any(link.state.armed for link in self.links):
-                return True, "All drones landed and disarmed."
+            if not any(link.state.armed for link in reachable):
+                break
             time.sleep(0.3)
-        return False, "Landing started, but not every drone has disarmed yet."
+        else:
+            problems.append("landing started, but not every drone has disarmed yet")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "All drones landed and disarmed."
 
     # ---- the control loop -----------------------------------------------------
 

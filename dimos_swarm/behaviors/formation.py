@@ -141,6 +141,9 @@ class Formation(Behavior):
             )
         return out
 
+    def at_rest(self) -> bool:
+        return math.hypot(self.center_goal[0] - self.center[0], self.center_goal[1] - self.center[1]) < 0.05
+
     def describe(self) -> str:
         return (
             f"formation '{self.shape}', {self.spacing:g} m spacing, heading {self.heading:.0f}, "

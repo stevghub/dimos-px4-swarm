@@ -1,0 +1,5 @@
+{
+  "the test tower": {"lat": 47.3982810, "lon": 8.5455940, "size_m": 20, "address": "60 m north of the default simulator start"},
+  "Pad B": {"lat": 47.3977420, "lon": 8.5461240},
+  "far hangar": {"lat": 47.4200000, "lon": 8.5455940}
+}

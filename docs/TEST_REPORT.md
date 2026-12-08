@@ -1,0 +1,119 @@
+# Test report
+
+Run on 8 December 2026. Autopilot: PX4 `main`, commit `6bd500ab`, three or five instances of PX4's
+built-in simulator (SIH, airframe 10040 `sihsim_quadx`). DimOS: `main`, commit `5d91102` (v0.0.16),
+installed with the `agents`, `drone` and `web` extras only. Python 3.12 unless stated.
+
+Every number below is from the simulator. None of it is from Gazebo, QGroundControl, a real LLM,
+a live map service or a real aircraft; see "Not tested" at the end.
+
+## Summary
+
+| Test | What it proves | Result |
+|---|---|---|
+| Unit tests, core (`pytest`, no DimOS) | Geometry, shapes, behaviours, speed and acceleration limits, separation check, GPS conversion, place lookup | 134 passed on Python 3.10, 3.11, 3.12, 3.13 |
+| Unit tests, DimOS layer (`pytest` inside DimOS) | Stream names and types match, every behaviour module satisfies `SwarmFleetSpec`, all 19 skills have a description and typed arguments | 168 passed (the 134 above plus 34) |
+| Flight tour, three drones (`scripts/swarm_demo.py`) | Every behaviour on real PX4 | 19 of 19 checks |
+| Flight tour, five drones (`--count 5`) | The same, and a full X | 19 of 19 checks |
+| Separation stop (`tests/flight/safety_stop.py`) | Two drones on one layer sent through each other are stopped; on separate layers the same swap completes | Passed |
+| Lost drone (`tests/flight/lost_link.py`) | One autopilot killed in flight: the rest freeze, landing reports the lost one | Passed |
+| DimOS skills (`dimos mcp call`) | Seven modules plus `McpServer` deploy; 19 skills listed; 12 called against flying drones in the final run | Passed |
+| DimOS agent with a scripted model | Message in, skill call out, drones move: takeoff, go to a named place, circle a named place, GPS report, come home | Passed |
+| One ground-station port (`scripts/check_links.py --gcs`) | Heartbeats from systems 1, 2 and 3 all arrive on UDP 14550 | Passed |
+| Clean install from the archive | `pip install` of the unpacked archive in a fresh environment, then the unit tests | Passed |
+
+## Flight tour, measured
+
+| Check | Three drones | Five drones | Pass limit |
+|---|---|---|---|
+| Takeoff altitudes (asked 10 / 13 / 16 ... m) | 10.1, 13.2, 15.5 m | 10.0, 13.0, 16.1, 19.2, 21.5 m | takeoff's own check; see note 1 |
+| GPS fix | 3D, 10 satellites each | 3D, 10 satellites each | 3D or better |
+| Formation shape error: vee | 0.21 m | 0.58 m | 1.0 m |
+| line | 0.33 m | 0.64 m | 1.0 m |
+| x | 0.34 m | 0.80 m | 1.0 m |
+| column | 0.49 m | 0.64 m | 1.0 m |
+| ring | 0.27 m | 0.69 m | 1.0 m |
+| echelon | 0.38 m | 0.81 m | 1.0 m |
+| Shape error while travelling 29 m | 0.33 m | 0.50 m | 1.5 m |
+| Shape error after a 90 degree turn | 0.36 m | 0.78 m | 1.0 m |
+| Go to a GPS coordinate: centre off target | 0.30 m | 0.29 m | 1.0 m |
+| Follow the leader, gap error while moving | mean 0.70, worst 2.19 m | mean 1.72, worst 6.64 m | mean under 2.0 m, followers behind; see note 2 |
+| Altitude layers reversed in flight | 20.1, 16.0, 12.0 m | 28.1, 24.0, 20.0, 16.0, 12.0 m | within 0.7 m |
+| Orbit, one lap at 20 m radius: radius error | 0.73 m | 0.97 m | 2.0 m |
+| Orbit: spacing error round the circle | 3.1 degrees | 2.0 degrees | 12 degrees |
+| Orbit: nose-to-centre error | 2 degrees | 2 degrees | reported only |
+| Go home: time, and distance from own takeoff point once stopped | 48 s, 0.41 m | 48 s, 0.41 m | 0.8 m |
+| Landing: distance from own takeoff point on the ground | 0.29 m | 0.16 m | 1.5 m |
+| Closest any two airborne drones came | 3.4 m | 3.0 m | at least 2.0 m and no safety stop |
+| Control loop: slowest tick (budget 50 ms) | 6.0 ms | 12.5 ms | 50 ms |
+
+Note 1. The takeoff check is taken the moment the climb is reported complete, which is why the top
+drone reads half a metre low; it finishes the climb within the next seconds.
+
+Note 2. In follow-the-leader each follower chases the leader's measured position, so the error grows
+down the line and peaks when the leader turns: 2.2 m for the second follower of three, 6.6 m for the
+fourth follower of five. The worst-case figure is reported but not part of the pass condition. A long line needs a larger gap or a slower leader.
+
+## Safety tests, measured
+
+| Event | Measured |
+|---|---|
+| Two drones at 10 m sent through each other | Stop fired at 7.9 m apart, closing at 4.0 m/s; closest approach 5.52 m |
+| The same swap on layers 10 / 14 / 18 m | Completed, no stop |
+| Drone 3's autopilot killed in flight | Loss noticed after 2.1 s; the other two moved 0.18 m in the next 4 s; landing brought both down and reported "drone 3: link lost, could not be commanded" |
+
+## DimOS, exercised
+
+`dimos list` shows `dimos-px4-swarm.swarm-agentic` and `dimos-px4-swarm.swarm-skills`.
+`dimos mcp list-tools` shows 19 `swarm_*` skills. On startup each of the six behaviour modules logs
+`receiving swarm_state`, and `PlacesModule` logs `receiving gps_location`, which is the evidence that
+`autoconnect` joined the streams.
+
+Called through `dimos mcp call` against flying drones, with the answer checked by eye:
+`swarm_takeoff`, `swarm_formation shape=x`, `swarm_move`, `swarm_follow_leader`,
+`swarm_set_drone_altitude`, `swarm_gps`, `swarm_find_place`, `swarm_goto_place` (one accepted, one
+refused for being 2478 m away against the 1000 m limit), `swarm_orbit_place` (radius 22 m chosen from a
+20 m footprint), `swarm_orbit`, `swarm_status`, `swarm_return_home`. The other skills
+(`swarm_turn`, `swarm_set_altitudes`, `swarm_orbit_gps`, `swarm_goto_gps`, `swarm_hold`,
+`swarm_land`, `swarm_connect`) were called the same way on an earlier build of the same modules.
+
+Agent path: with `DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json`, five
+`dimos agent-send` messages produced the five expected skill calls and the drones took off, flew to
+"pad b", circled "the test tower" for half a lap at 22 m, reported GPS, came home and landed. The
+model's answers are scripted, so this proves the wiring from message to motor, not an LLM's choice
+of skill.
+
+## Bugs found by this testing, and fixed
+
+1. **"Arrived home" was reported while the drones were still flying through.** The go-home check
+   only asked "is every drone within 0.8 m of its takeoff point", which is true for an instant as
+   a drone passes over it at speed. `swarm_return_home` would then have started the landing early,
+   1.2 to 1.5 m off. It now needs close and stopped for one second, and stays true once reached.
+2. **"Settled" could be true in the first instant after a move command**, before anything had begun
+   to move. Behaviours now report whether they still intend to move (`at_rest`), and "settled"
+   respects it.
+3. **Status said "on the ground" while drones were still descending.** It now says "landing".
+4. Earlier rounds: arrival overshoot of 0.9 m on short moves (fixed with acceleration feed-forward);
+   a separation stop that triggered at a fixed 2 m, too late at 8 m/s closing (now uses closing
+   speed); landing that hung on a drone whose link was gone (now reported and skipped).
+
+## Known behaviour, not fixed
+
+- After a long leg at 4 m/s the drones run 1.4 to 1.6 m past the stop point and take about 10 s to
+  settle back. After 29 m at 2.5 m/s it is about 0.8 m. Gentler braking and sending position 0.3 s
+  later than acceleration were both tried; neither changed it. The cause is not established.
+- `dimos topic echo` cannot show `swarm_state` or `gps_location`, because they are plain Python
+  objects sent pickled rather than LCM message types.
+- With three drones the `x` shape is a centre and two front arms.
+
+## Not tested
+
+| Not tested | Why | What stands in for it |
+|---|---|---|
+| Gazebo with three x500 (`scripts/sim_gazebo.sh`) | Gazebo cannot be downloaded where this was built | The same PX4, the same ports and the same code flown on SIH. Flight dynamics differ |
+| QGroundControl showing three vehicles | No display, and its download host is blocked | All three systems' heartbeats arriving on its port |
+| A real LLM choosing skills | No API key | A scripted model through the real DimOS agent |
+| Live Google Maps and OpenStreetMap lookups | Both hosts are blocked | Parsers tested against replies written to the documented formats |
+| `scripts/add_building.sh`, `scripts/qgc.sh` | Need Gazebo and a display | `bash -n` and shellcheck only |
+| Wind, GPS error, sensor noise beyond SIH defaults, loss of the ground computer | Not simulated | Nothing |
+| The X500 V2 airframe itself | No hardware | Nothing. Gains, speeds and the stop behaviour above will differ |

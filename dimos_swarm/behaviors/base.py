@@ -44,6 +44,16 @@ class Behavior:
         """True once a behaviour with an end (a set number of orbit laps, going home) is done."""
         return False
 
+    def at_rest(self) -> bool:
+        """False while the behaviour itself still means to move the drones.
+
+        A formation that has been told to go somewhere is not at rest until its
+        centre gets there, even in the first instant when nothing has moved yet.
+        Without this, "has the fleet arrived?" asked straight after a move
+        command would wrongly answer yes.
+        """
+        return True
+
     def describe(self) -> str:
         return self.name
 

@@ -101,6 +101,9 @@ class Orbit(Behavior):
     def finished(self) -> bool:
         return self.phase == "done"
 
+    def at_rest(self) -> bool:
+        return self.phase == "done"
+
     def laps_done(self) -> float:
         return self.turned / (2 * math.pi)
 

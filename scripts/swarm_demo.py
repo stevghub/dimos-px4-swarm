@@ -108,12 +108,22 @@ def main() -> int:
 
     try:
         # ---- takeoff to altitude layers --------------------------------------
-        print("\nTakeoff to 10 / 13 / 16 m ...", flush=True)
+        print("\nTakeoff to " + " / ".join(f"{a:g}" for a in fleet.altitudes) + " m ...", flush=True)
         ok, msg = fleet.takeoff()
         alts = ", ".join(f"{fleet.position(i)[2]:.1f}" for i in range(fleet.count))
         record("takeoff to altitude layers", ok, f"{msg} Altitudes: {alts} m")
         if not ok:
             return 1
+
+        # ---- GPS: does every drone report a real fix? ---------------------------------
+        wait(1.5)   # the fix-quality message arrives once a second
+        fixes = ", ".join(
+            f"drone {i + 1} {link.state.gps_fix_name}"
+            + (f" ({link.state.satellites} sats)" if link.state.satellites >= 0 else "")
+            for i, link in enumerate(fleet.links)
+        )
+        record("GPS fix", all(link.state.gps_fix >= 3 for link in fleet.links), fixes)
+        print(fleet.gps_text(), flush=True)
 
         # ---- formations ---------------------------------------------------------
         shapes = ["vee"] if args.quick else ["vee", "line", "x", "column", "ring", "echelon"]
@@ -156,6 +166,30 @@ def main() -> int:
             err = shape_error(fleet, slots_for("vee", fleet.count, args.spacing, 90.0))
             record("formation turn", arrived and err < 1.0, f"shape error {err:.2f} m")
 
+            # ---- fly the formation to a GPS coordinate -------------------------------------
+            centre_north, centre_east = formation.center
+            goal_lat, goal_lon = fleet.to_lat_lon(centre_north + 25.0, centre_east - 15.0)
+            print(f"\nFlying the formation to GPS {geo.format_lat_lon(goal_lat, goal_lon)} ...", flush=True)
+            fleet.go_to_gps(goal_lat, goal_lon)
+            end = time.monotonic() + 60
+            time.sleep(1.0)
+            while time.monotonic() < end and not (
+                fleet.settled() and geo.distance(*formation.center, *formation.center_goal) < 0.1
+            ):
+                watch.sample()
+                time.sleep(0.1)
+            wait(2.0)
+            # Judge it purely from what the drones' GPS says, not from our own bookkeeping.
+            reported = [fleet.gps(i) for i in range(fleet.count)]
+            mean_lat = sum(g[0] for g in reported) / fleet.count
+            mean_lon = sum(g[1] for g in reported) / fleet.count
+            miss = geo.distance(*geo.to_north_east(mean_lat, mean_lon, goal_lat, goal_lon), 0.0, 0.0)
+            record(
+                "go to a GPS coordinate",
+                miss < 1.0,
+                f"formation centre by GPS {geo.format_lat_lon(mean_lat, mean_lon)}, {miss:.2f} m from the target",
+            )
+
             # ---- follow the leader ---------------------------------------------------
             print("\nFollow the leader: drone 1 leads 40 m north, then 40 m east ...", flush=True)
             follow = FollowLeader(leader=0, gap=args.spacing, speed=2.0)
@@ -190,8 +224,9 @@ def main() -> int:
             )
 
             # ---- change the altitude layers --------------------------------------------
-            print("\nNew altitude layers: 20 / 12 / 16 m ...", flush=True)
-            new_alts = [20.0, 12.0, 16.0][: fleet.count]
+            # Reverse the stack: the lowest drone becomes the highest.
+            new_alts = [12.0 + 4.0 * (fleet.count - 1 - i) for i in range(fleet.count)]
+            print("\nNew altitude layers: " + " / ".join(f"{a:g}" for a in new_alts) + " m ...", flush=True)
             fleet.set_altitudes(new_alts)
             arrived = settle(40)
             got = [fleet.position(i)[2] for i in range(fleet.count)]
@@ -234,12 +269,47 @@ def main() -> int:
         home = GoHome()
         fleet.set_behavior(home)
         end = time.monotonic() + 120
+        t_home = time.monotonic()
+        next_note = 0.0
         while time.monotonic() < end and not home.finished():
             watch.sample()
+            if os.environ.get("SWARM_DEMO_TRACE") and time.monotonic() - t_home >= next_note:
+                next_note += 5.0
+                print(f"    t={time.monotonic() - t_home:5.1f}s  " + "  ".join(
+                    f"d{i + 1} ref {geo.distance(fleet.refs[i].north, fleet.refs[i].east, *fleet.home[i]):6.1f} "
+                    f"act {geo.distance(*fleet.position(i)[:2], *fleet.home[i]):6.1f} alt {fleet.position(i)[2]:.1f}"
+                    for i in range(fleet.count)), flush=True)
             time.sleep(0.1)
+        took = time.monotonic() - t_home
         wait(2.0)
         off = max(geo.distance(*fleet.position(i)[:2], *fleet.home[i]) for i in range(fleet.count))
-        record("go home", home.finished(), f"worst distance from own takeoff point {off:.2f} m")
+        record(
+            "go home",
+            home.finished() and off < 0.8,
+            f"all drones stopped over their own takeoff points after {took:.0f} s; worst distance {off:.2f} m",
+        )
+        if not home.finished():
+            # Say exactly who is where, so a failure here can be understood from the log alone.
+            for i in range(fleet.count):
+                north, east, alt = fleet.position(i)
+                ref = fleet.refs[i]
+                print(
+                    f"    drone {i + 1}: home ({fleet.home[i][0]:+.2f}, {fleet.home[i][1]:+.2f})  "
+                    f"reference ({ref.north:+.2f}, {ref.east:+.2f})  actual ({north:+.2f}, {east:+.2f}) at {alt:.1f} m  "
+                    f"mode {fleet.links[i].state.mode_name}  armed {fleet.links[i].state.armed}  "
+                    f"streaming {ref.streaming}",
+                    flush=True,
+                )
+            print("    behaviour:", fleet.behavior.describe() if fleet.behavior else None, "| events:", fleet.events[-2:], flush=True)
+            hold_s = float(os.environ.get("SWARM_DEMO_HOLD_ON_FAIL", "0"))
+            t_hold = time.monotonic()
+            while time.monotonic() - t_hold < hold_s:
+                errs = []
+                for i in range(fleet.count):
+                    north, east, _ = fleet.position(i)
+                    errs.append(f"d{i + 1} ({north - fleet.home[i][0]:+.2f}, {east - fleet.home[i][1]:+.2f})")
+                print(f"    hold t={time.monotonic() - t_hold:5.1f}s  error north,east: " + "  ".join(errs), flush=True)
+                time.sleep(5.0)
 
         print("\nLanding ...", flush=True)
         ok, msg = fleet.land()

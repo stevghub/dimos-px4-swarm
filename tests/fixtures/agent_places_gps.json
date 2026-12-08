@@ -1,0 +1,14 @@
+{
+  "responses": [
+    {"content": "", "tool_calls": [{"name": "swarm_takeoff", "args": {"altitude": 12, "step": 4}, "id": "call_1", "type": "tool_call"}]},
+    {"content": "All three drones are airborne at 12, 16 and 20 m.", "tool_calls": []},
+    {"content": "", "tool_calls": [{"name": "swarm_goto_place", "args": {"place": "pad b"}, "id": "call_2", "type": "tool_call"}]},
+    {"content": "The map matched Pad B from your place book and the swarm flew there.", "tool_calls": []},
+    {"content": "", "tool_calls": [{"name": "swarm_orbit_place", "args": {"place": "the test tower", "laps": 0.5}, "id": "call_3", "type": "tool_call"}]},
+    {"content": "Circling the test tower; the radius was chosen from its size.", "tool_calls": []},
+    {"content": "", "tool_calls": [{"name": "swarm_gps", "args": {}, "id": "call_4", "type": "tool_call"}]},
+    {"content": "Those are the drones' GPS coordinates.", "tool_calls": []},
+    {"content": "", "tool_calls": [{"name": "swarm_return_home", "args": {}, "id": "call_5", "type": "tool_call"}]},
+    {"content": "The drones are returning home and will land.", "tool_calls": []}
+  ]
+}

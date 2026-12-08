@@ -1,0 +1,413 @@
+"""SwarmFleetModule: the one module that talks to the drones.
+
+It owns the `Fleet` (the MAVLink links and the 20 Hz control loop) and is the
+only module that ever sends a setpoint. Everything else in the swarm reaches
+the drones through it, in the three ways DimOS modules can talk:
+
+  Out streams   `swarm_state` (a snapshot of the whole swarm, five times a second)
+                and `gps_location` (the GPS position of the middle of the group,
+                once a second). Any module with a matching `In` receives them.
+  RPCs          the `fleet_*` methods, which the behaviour modules call through
+                `SwarmFleetSpec` to start a formation, an orbit and so on.
+  Skills        the whole-fleet actions the agent calls directly: connect, take
+                off, land, hold, return home, move, status.
+
+Why one module owns all the drones, instead of one module per drone: something
+has to compute where three aircraft go on the same clock, and only one writer
+may send setpoints to an aircraft. The control loop is that one place.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from dimos.agents.annotation import skill
+from dimos.core.core import rpc
+from dimos.core.module import Module, ModuleConfig
+from dimos.core.stream import Out
+from dimos.mapping.models import LatLon
+from dimos.utils.logging_config import setup_logger
+
+from .. import altitude_layers, geo
+from ..behaviors import SHAPES, FollowLeader, Formation, GoHome, Hold, Orbit
+from ..behaviors.orbit import MIN_RADIUS_M
+from ..fleet import Fleet, default_connections
+from ..messages import DroneSnapshot, SwarmState
+
+logger = setup_logger()
+
+MIN_SPACING_M = 3.0
+MAX_SPACING_M = 50.0
+SETTLE_WAIT_S = 25.0     # how long a skill waits for the drones before reporting back
+_STATE_HZ = 5.0
+
+
+class SwarmFleetConfig(ModuleConfig):
+    count: int = 3                    # number of drones
+    base_port: int = 14540            # drone N listens on base_port + (N - 1)
+    connections: list[str] = []       # explicit MAVLink links; overrides count/base_port
+    max_speed: float = 4.0            # m/s, hard limit on how fast any drone is asked to move
+    max_range: float = 1000.0         # m, nothing is sent further than this from the origin
+
+
+class SwarmFleetModule(Module):
+    """Owns every drone. Publishes the swarm's state; accepts commands as RPCs and skills."""
+
+    dedicated_worker = True   # the control loop should not share a process with anything else
+
+    config: SwarmFleetConfig
+
+    # Outputs
+    swarm_state: Out[SwarmState]   # the whole swarm, five times a second
+    gps_location: Out[LatLon]      # GPS of the middle of the group, once a second
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.fleet: Fleet | None = None
+        self._connect_message = "Not connected yet."
+        self._connect_thread: threading.Thread | None = None
+        self._home_thread: threading.Thread | None = None
+        self._publishing = False
+
+    # ---- lifecycle -----------------------------------------------------------
+
+    @rpc
+    def start(self) -> None:
+        super().start()
+        self._publishing = True
+        threading.Thread(target=self._publish_loop, name="swarm-publish", daemon=True).start()
+        # Connect in the background so DimOS does not wait on the simulator.
+        self._connect_thread = threading.Thread(target=self._connect, name="swarm-connect", daemon=True)
+        self._connect_thread.start()
+
+    @rpc
+    def stop(self) -> None:
+        self._publishing = False
+        if self.fleet is not None:
+            self.fleet.close()
+        super().stop()
+
+    def _connect(self) -> None:
+        links = list(self.config.connections) or default_connections(self.config.count, self.config.base_port)
+        fleet = Fleet(links, max_speed=self.config.max_speed)
+        ok, message = fleet.connect()
+        self._connect_message = message
+        if ok:
+            self.fleet = fleet
+            logger.info(f"Swarm: {message}")
+        else:
+            fleet.close()
+            logger.error(f"Swarm: {message}")
+
+    # ---- the Out streams --------------------------------------------------------
+
+    def _publish_loop(self) -> None:
+        """Publish `swarm_state` at 5 Hz and `gps_location` at 1 Hz, for as long as the module runs."""
+        tick = 0
+        while self._publishing:
+            try:
+                state = self._snapshot()
+                self.swarm_state.publish(state)
+                if tick % int(_STATE_HZ) == 0 and state.center is not None:
+                    self.gps_location.publish(LatLon(lat=state.center[0], lon=state.center[1]))
+            except Exception as exc:  # a publishing hiccup must never disturb the flying
+                logger.debug(f"Swarm: could not publish state: {exc!r}")
+            tick += 1
+            time.sleep(1.0 / _STATE_HZ)
+
+    def _snapshot(self) -> SwarmState:
+        fleet = self.fleet
+        if fleet is None or fleet.origin is None:
+            return SwarmState(
+                stamp=time.time(), connected=False, flying=False, settled=False,
+                behavior="not connected", text=self._not_ready() or "Not connected.",
+            )
+        drones = []
+        for i, link in enumerate(fleet.links):
+            s = link.state
+            north, east, alt = fleet.position(i)
+            drones.append(
+                DroneSnapshot(
+                    number=i + 1, north=north, east=east, altitude=alt, heading=s.heading,
+                    lat=s.lat, lon=s.lon, armed=s.armed, mode=s.mode_name, battery_pct=s.battery_pct,
+                    gps_fix=s.gps_fix_name, satellites=s.satellites,
+                )
+            )
+        return SwarmState(
+            stamp=time.time(),
+            connected=True,
+            flying=fleet.flying(),
+            settled=fleet.settled(),
+            behavior=fleet.activity(),
+            altitudes=list(fleet.altitudes),
+            drones=drones,
+            origin=fleet.origin,
+            center=fleet.to_lat_lon(*fleet.center()),
+            events=list(fleet.events[-5:]),
+            text=fleet.status_text(),
+            gps_text=fleet.gps_text(),
+            max_range=self.config.max_range,
+        )
+
+    # ---- helpers ---------------------------------------------------------------
+
+    def _not_ready(self) -> str | None:
+        if self.fleet is None:
+            if self._connect_thread is not None and self._connect_thread.is_alive():
+                return "Not ready: still connecting to the drones. Try again in a few seconds."
+            return f"Not ready: not connected to the drones. {self._connect_message} Use swarm_connect to retry."
+        return None
+
+    def _not_flying(self) -> str | None:
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        if not self.fleet.flying():
+            return "Not ready: the drones are on the ground. Use swarm_takeoff first."
+        return None
+
+    def _too_far(self, north: float, east: float, margin: float = 0.0) -> str | None:
+        dist = geo.distance(0.0, 0.0, north, east) + margin
+        if dist > self.config.max_range:
+            return (
+                f"Refused: that is {dist:.0f} m from the takeoff area and the limit is "
+                f"{self.config.max_range:.0f} m."
+            )
+        return None
+
+    def _report(self, lead: str, wait: bool = True) -> str:
+        """Wait briefly for the drones to reach their targets, then describe the real state."""
+        assert self.fleet is not None
+        arrived = self.fleet.wait_until_settled(SETTLE_WAIT_S) if wait else True
+        note = "" if arrived else " Still moving into place; call swarm_status to check."
+        return f"{lead}{note}\n{self.fleet.status_text()}"
+
+    # ---- RPCs for the behaviour modules (see spec.py) ------------------------------
+
+    @rpc
+    def fleet_state(self) -> SwarmState:
+        """The current snapshot, for a module that has not received one on the stream yet."""
+        return self._snapshot()
+
+    @rpc
+    def fleet_formation(self, shape: str, spacing: float, heading: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        if shape not in SHAPES:
+            return f"Refused: unknown shape '{shape}'. Choose from: {', '.join(SHAPES)}."
+        if not MIN_SPACING_M <= spacing <= MAX_SPACING_M:
+            return f"Refused: spacing must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
+        self.fleet.set_behavior(Formation(shape, float(spacing), float(heading)))
+        return f"Forming '{shape}' with {spacing:g} m spacing, facing {heading % 360:.0f}."
+
+    @rpc
+    def fleet_turn(self, heading: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        if not isinstance(self.fleet.behavior, Formation):
+            return "Refused: not in a formation. Use swarm_formation first."
+        self.fleet.behavior.turn_to(float(heading))
+        return f"Formation turning to face {heading % 360:.0f}."
+
+    @rpc
+    def fleet_move_by(self, north: float, east: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        behavior = self.fleet.behavior
+        if isinstance(behavior, Formation):
+            goal = (behavior.center_goal[0] + north, behavior.center_goal[1] + east)
+        elif isinstance(behavior, FollowLeader):
+            goal = (behavior.goal[0] + north, behavior.goal[1] + east)
+        else:
+            return "Refused: nothing to move. Start swarm_formation or swarm_follow_leader first."
+        refused = self._too_far(*goal)
+        if refused:
+            return refused
+        what = self.fleet.go_to(*goal)
+        return f"Moving {what} {north:+g} m north, {east:+g} m east."
+
+    @rpc
+    def fleet_go_to(self, north: float, east: float, speed: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        refused = self._too_far(north, east)
+        if refused:
+            return refused
+        dist = geo.distance(*self.fleet.center(), north, east)
+        what = self.fleet.go_to(north, east)
+        behavior = self.fleet.behavior
+        if speed > 0 and isinstance(behavior, (Formation, FollowLeader)):
+            behavior.speed = max(0.5, min(float(speed), self.fleet.max_speed - 1.0))
+        cruise = getattr(behavior, "speed", 2.5)
+        return f"Sending {what} {dist:.0f} m at {cruise:g} m/s, about {dist / cruise:.0f} s."
+
+    @rpc
+    def fleet_follow(self, leader: int, gap: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        if not 1 <= int(leader) <= self.fleet.count:
+            return f"Refused: leader must be between 1 and {self.fleet.count}."
+        if not MIN_SPACING_M <= gap <= MAX_SPACING_M:
+            return f"Refused: gap must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
+        self.fleet.set_behavior(FollowLeader(int(leader) - 1, float(gap)))
+        return f"Drone {int(leader)} is leading; the others follow {gap:g} m apart."
+
+    @rpc
+    def fleet_set_altitudes(self, altitudes: list[float]) -> str:
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        ok, warning = altitude_layers.check(list(altitudes), self.fleet.count)
+        if not ok:
+            return f"Refused: {warning}"
+        self.fleet.set_altitudes([float(a) for a in altitudes])
+        lead = "Altitude layers set to " + ", ".join(f"{a:g} m" for a in altitudes) + "."
+        return f"{lead} {warning}".strip()
+
+    @rpc
+    def fleet_orbit(self, north: float, east: float, radius: float, laps: float, speed: float, clockwise: bool) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        if radius < MIN_RADIUS_M:
+            return f"Refused: radius must be at least {MIN_RADIUS_M:g} m."
+        refused = self._too_far(north, east, margin=radius)
+        if refused:
+            return refused
+        speed = max(0.5, min(float(speed), self.fleet.max_speed - 1.0))
+        self.fleet.set_behavior(Orbit((float(north), float(east)), float(radius), speed, float(laps), bool(clockwise)))
+        lap_time = 2 * 3.14159 * radius / speed
+        centre = geo.format_lat_lon(*self.fleet.to_lat_lon(north, east))
+        return (
+            f"Joining a {radius:g} m circle round {north:+.0f} m north, {east:+.0f} m east (GPS {centre}). "
+            f"{laps:g} lap(s) at {speed:g} m/s take about {lap_time * laps:.0f} s once all drones are on the circle."
+        )
+
+    # ---- skills: whole-fleet actions -----------------------------------------------
+
+    @skill
+    def swarm_connect(self) -> str:
+        """Connect (or reconnect) to the drones. Only needed if a skill says the swarm is not connected."""
+        if self.fleet is not None:
+            return "Already connected.\n" + self.fleet.status_text()
+        if self._connect_thread is not None and self._connect_thread.is_alive():
+            return "Still connecting. Try again in a few seconds."
+        self._connect()
+        return self._connect_message
+
+    @skill
+    def swarm_status(self) -> str:
+        """Report every drone's real position, altitude, flight mode, battery and GPS coordinate,
+        how close the closest two drones are, and what the swarm is doing. Use this instead of guessing."""
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        return self.fleet.status_text()
+
+    @skill
+    def swarm_takeoff(self, altitude: float = 10.0, step: float = 3.0) -> str:
+        """Arm all drones and climb. Each drone gets its own altitude layer: drone 1 at
+        `altitude`, drone 2 `step` metres higher, drone 3 another `step` higher.
+
+        Args:
+            altitude: height of the lowest drone in metres (2 to 120)
+            step: height difference between one drone and the next in metres (use 2 or more)
+        """
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        layers = altitude_layers.stacked(float(altitude), float(step), self.fleet.count)
+        ok, warning = altitude_layers.check(layers, self.fleet.count)
+        if not ok:
+            return f"Refused: {warning}"
+        ok, message = self.fleet.takeoff(layers)
+        if not ok:
+            return f"Takeoff failed: {message}\n{self.fleet.status_text()}"
+        lead = "Airborne." + (f" {warning}" if warning else "")
+        return f"{lead}\n{self.fleet.status_text()}"
+
+    @skill
+    def swarm_move(self, north: float = 0.0, east: float = 0.0) -> str:
+        """Move the whole group by a distance, keeping its shape. In a formation the formation
+        moves; in follow-the-leader the leader moves and the others trail it. Use negative
+        numbers for south and west.
+
+        Args:
+            north: metres to move north (negative = south)
+            east: metres to move east (negative = west)
+        """
+        answer = self.fleet_move_by(float(north), float(east))
+        if answer.startswith(("Refused:", "Not ready:")):
+            return answer
+        assert self.fleet is not None
+        eta = geo.distance(0.0, 0.0, north, east) / 2.5
+        if eta > SETTLE_WAIT_S:
+            return f"{answer} About {eta:.0f} s; call swarm_status to follow progress.\n{self.fleet.status_text()}"
+        time.sleep(min(eta, SETTLE_WAIT_S))
+        return self._report(answer)
+
+    @skill
+    def swarm_hold(self) -> str:
+        """Stop and hover: every drone holds its current place at its own altitude layer."""
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        self.fleet.set_behavior(Hold(use_actual_position=True))
+        return self._report("Holding position.", wait=False)
+
+    @skill
+    def swarm_return_home(self) -> str:
+        """Fly every drone back above its own takeoff point, keeping the altitude layers on
+        the way, then land them all."""
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        home = GoHome()
+        self.fleet.set_behavior(home)
+
+        def _land_when_home() -> None:
+            deadline = time.monotonic() + 900.0
+            while time.monotonic() < deadline:
+                if self.fleet is None or self.fleet.behavior is not home:
+                    return  # the user asked for something else in the meantime
+                if home.finished():
+                    time.sleep(2.0)
+                    self.fleet.land()
+                    return
+                time.sleep(0.2)
+
+        self._home_thread = threading.Thread(target=_land_when_home, name="swarm-home", daemon=True)
+        self._home_thread.start()
+        return "Returning home; the drones will land when they arrive. Call swarm_status to check.\n" + self.fleet.status_text()
+
+    @skill
+    def swarm_land(self) -> str:
+        """Land every drone where it is now."""
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        ok, message = self.fleet.land()
+        return f"{message}\n{self.fleet.status_text()}" if ok else f"Landing problem: {message}\n{self.fleet.status_text()}"
+
+
+# Shapes are re-exported so the formation module validates against the same list the fleet flies.
+__all__ = ["MAX_SPACING_M", "MIN_SPACING_M", "SHAPES", "SwarmFleetConfig", "SwarmFleetModule"]

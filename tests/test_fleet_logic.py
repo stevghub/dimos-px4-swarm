@@ -178,3 +178,24 @@ def test_drones_on_the_ground_are_ignored():
     place(fleet, 2, 0, 1.0, 0.0, armed=False)
     assert fleet._conflict() is None
     assert fleet.closest_pair() is None
+
+
+def test_not_settled_in_the_instant_after_a_move_command(three_on_a_line):
+    """Regression: found in flight testing. Straight after move_to nothing has moved yet,
+    so position and speed alone would say "arrived". The behaviour must say it is not at rest."""
+    from dimos_swarm.behaviors import FollowLeader, Formation
+
+    formation = Formation("line", 6.0)
+    formation.start(three_on_a_line)
+    assert formation.at_rest()
+    formation.move_to(50.0, 0.0)
+    assert not formation.at_rest()
+    for _ in range(2000):
+        formation.targets(three_on_a_line, 0.05)
+    assert formation.at_rest()
+
+    follow = FollowLeader(leader=0, gap=6.0)
+    follow.start(three_on_a_line)
+    assert follow.at_rest()
+    follow.lead_by(20.0, 0.0)
+    assert not follow.at_rest()

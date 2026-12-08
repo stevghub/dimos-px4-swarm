@@ -106,6 +106,9 @@ class FollowLeader(Behavior):
             )
         return out
 
+    def at_rest(self) -> bool:
+        return math.hypot(self.goal[0] - self._leader_point[0], self.goal[1] - self._leader_point[1]) < 0.05
+
     def describe(self) -> str:
         return (
             f"following drone {self.leader + 1}, {self.gap:g} m gaps, course {self.course:.0f}, "

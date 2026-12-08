@@ -280,13 +280,33 @@ def test_hold_keeps_each_drone_on_its_spot_and_layer(three_on_a_line):
     assert [t.alt for t in targets] == [10.0, 13.0, 16.0]
 
 
-def test_go_home_finishes_only_when_every_drone_is_back():
+def test_go_home_finishes_only_when_every_drone_is_back_and_stopped():
     fleet = FakeFleet([(40.0, 0.0), (40.0, 3.0), (0.0, 6.0)])
     fleet.home = [(0.0, 0.0), (0.0, 3.0), (0.0, 6.0)]
     home = GoHome()
     targets = home.targets(fleet, 0.05)
     assert [(t.north, t.east) for t in targets] == fleet.home
     assert not home.finished()
+
+    # Over the home points but still flying through at 3 m/s: not arrived.
+    # (Regression: flight testing caught the old check calling this "home".)
     fleet.positions = [[0.2, 0.1], [0.0, 3.3], [0.0, 6.0]]
+    fleet.velocities = [[-3.0, 0.0], [-3.0, 0.0], [0.0, 0.0]]
+    for _ in range(40):
+        home.targets(fleet, 0.05)
+    assert not home.finished()
+
+    # Stopped, but only for a moment: still not arrived.
+    fleet.velocities = [[0.0, 0.0], [0.1, 0.0], [0.0, 0.0]]
+    for _ in range(10):
+        home.targets(fleet, 0.05)
+    assert not home.finished()
+
+    # Stopped and in place for a full second: arrived, and it stays arrived.
+    for _ in range(15):
+        home.targets(fleet, 0.05)
+    assert home.finished()
+    fleet.positions = [[1.5, 0.1], [0.0, 3.3], [0.0, 6.0]]
     home.targets(fleet, 0.05)
     assert home.finished()
+

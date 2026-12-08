@@ -1,0 +1,255 @@
+"""Map knowledge: turn "an address or a place name" into a GPS coordinate.
+
+Three sources are tried, in this order:
+
+  1. the place book   names you defined yourself ("the office", "pad A"), in a JSON file.
+                      Works offline and always wins, so your own names are never
+                      overridden by a business on the other side of town.
+  2. Google Maps      Places API (New) text search. Best for businesses, landmarks and
+                      street addresses. Needs GOOGLE_MAPS_API_KEY.
+  3. OpenStreetMap    the Nominatim search service. No key needed.
+
+Text that already is a coordinate ("47.3980, 8.5460") is recognised and used as is.
+
+Searches are biased toward where the swarm is, so "the library" means the one
+nearby. Each result also carries the size of the thing found when the map
+knows it, which is what lets "circle the library" pick a radius that clears
+the walls.
+
+This file has no DimOS in it and uses only the standard library.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+from . import geo
+
+USER_AGENT = "dimos-px4-swarm/0.1 (+https://github.com/stevghub/dimos-px4-swarm)"
+GOOGLE_URL = "https://places.googleapis.com/v1/places:searchText"
+OSM_URL = "https://nominatim.openstreetmap.org/search"
+DEFAULT_PLACE_BOOK = "~/.config/dimos-px4-swarm/places.json"
+_TIMEOUT_S = 10
+
+# A "place" wider than this is a district or a city, not something to circle.
+_MAX_BUILDING_SIZE_M = 400.0
+_ORBIT_MARGIN_M = 12.0     # how far outside the walls the circle is drawn
+_MIN_ORBIT_RADIUS_M = 15.0
+
+
+@dataclass
+class Place:
+    name: str                    # what the map calls it
+    lat: float
+    lon: float
+    source: str                  # "place book", "Google Maps", "OpenStreetMap" or "coordinates"
+    address: str = ""
+    size_m: float | None = None  # the longest side of its outline in metres, when the map knows it
+
+    def suggested_orbit_radius(self) -> float | None:
+        """A radius that circles the place clear of its walls, or None if its size is unknown or too big."""
+        if self.size_m is None or self.size_m > _MAX_BUILDING_SIZE_M:
+            return None
+        return max(_MIN_ORBIT_RADIUS_M, math.ceil(self.size_m / 2.0 + _ORBIT_MARGIN_M))
+
+    def describe(self) -> str:
+        text = f"{self.name} ({self.source}) at {geo.format_lat_lon(self.lat, self.lon)}"
+        if self.address and self.address != self.name:
+            text += f", {self.address}"
+        if self.size_m is not None and self.size_m <= _MAX_BUILDING_SIZE_M:
+            text += f", about {self.size_m:.0f} m across"
+        return text
+
+
+class PlaceLookupError(Exception):
+    """Nothing was found, with the reason from each source that was tried."""
+
+
+def parse_coordinates(text: str) -> Place | None:
+    """ "47.3980, 8.5460" -> a Place. Anything else -> None."""
+    match = re.match(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$", text)
+    if not match:
+        return None
+    lat, lon = float(match.group(1)), float(match.group(2))
+    if not geo.valid_lat_lon(lat, lon):
+        return None
+    return Place(geo.format_lat_lon(lat, lon), lat, lon, "coordinates")
+
+
+def _box_size_m(south: float, north: float, west: float, east: float) -> float:
+    """The longest side, in metres, of a box given by its corner latitudes and longitudes."""
+    height = geo.distance(*geo.to_north_east(north, west, south, west), 0.0, 0.0)
+    width = geo.distance(*geo.to_north_east(south, east, south, west), 0.0, 0.0)
+    return max(height, width)
+
+
+# ---- 1. the place book ----------------------------------------------------------------------
+
+
+def load_place_book(path: str | None = None) -> dict[str, dict]:
+    """Read the user's own named places. A missing file is simply an empty book.
+
+    The file is JSON, one entry per name:
+        {"the office": {"lat": 37.78097, "lon": -122.40688, "size_m": 30},
+         "pad a":      {"lat": 37.78020, "lon": -122.40771}}
+    """
+    path = os.path.expanduser(path or os.environ.get("DIMOS_SWARM_PLACES_FILE") or DEFAULT_PLACE_BOOK)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        raw = json.load(handle)
+    book = {}
+    for name, entry in raw.items():
+        lat, lon = float(entry["lat"]), float(entry["lon"])
+        if not geo.valid_lat_lon(lat, lon):
+            raise ValueError(f"Place book entry '{name}' has an unusable coordinate: {lat}, {lon}")
+        book[name.strip().lower()] = {"name": name.strip(), **entry, "lat": lat, "lon": lon}
+    return book
+
+
+def _normalise(text: str) -> str:
+    """Lower-case, and drop a leading "the" so "the office" and "office" are the same name."""
+    text = re.sub(r"\s+", " ", text.strip().lower())
+    return re.sub(r"^the ", "", text)
+
+
+def from_place_book(query: str, book: dict[str, dict]) -> Place | None:
+    wanted = _normalise(query)
+    for key, entry in book.items():
+        if _normalise(key) == wanted:
+            size = entry.get("size_m")
+            return Place(
+                entry["name"], entry["lat"], entry["lon"], "place book",
+                address=str(entry.get("address", "")), size_m=float(size) if size is not None else None,
+            )
+    return None
+
+
+# ---- 2. Google Maps ----------------------------------------------------------------------------
+
+
+def from_google(query: str, api_key: str, near: tuple[float, float] | None = None, fetch=None) -> Place | None:
+    """Google Places API (New), text search. The key travels in a header, never in the URL."""
+    body: dict = {"textQuery": query, "pageSize": 1}
+    if near is not None:
+        body["locationBias"] = {
+            "circle": {"center": {"latitude": near[0], "longitude": near[1]}, "radius": 20000.0}
+        }
+    request = urllib.request.Request(
+        GOOGLE_URL,
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.location,places.viewport",
+        },
+    )
+    places = json.loads((fetch or _fetch)(request)).get("places", [])
+    if not places:
+        return None
+    first = places[0]
+    size = None
+    viewport = first.get("viewport")
+    if viewport:
+        size = _box_size_m(
+            viewport["low"]["latitude"], viewport["high"]["latitude"],
+            viewport["low"]["longitude"], viewport["high"]["longitude"],
+        )
+    return Place(
+        first.get("displayName", {}).get("text", query),
+        float(first["location"]["latitude"]),
+        float(first["location"]["longitude"]),
+        "Google Maps",
+        address=first.get("formattedAddress", ""),
+        size_m=size,
+    )
+
+
+# ---- 3. OpenStreetMap ---------------------------------------------------------------------------
+
+
+def from_osm(query: str, near: tuple[float, float] | None = None, fetch=None) -> Place | None:
+    """OpenStreetMap's Nominatim search. Free, no key; please keep it to about one request a second."""
+    params = {"q": query, "format": "jsonv2", "limit": "1"}
+    if near is not None:
+        # Prefer results inside a box of roughly 50 km round the swarm, without excluding others.
+        d_lat = 0.25
+        d_lon = 0.25 / max(math.cos(math.radians(near[0])), 0.1)
+        params["viewbox"] = f"{near[1] - d_lon},{near[0] + d_lat},{near[1] + d_lon},{near[0] - d_lat}"
+    request = urllib.request.Request(
+        OSM_URL + "?" + urllib.parse.urlencode(params), headers={"User-Agent": USER_AGENT}
+    )
+    results = json.loads((fetch or _fetch)(request))
+    if not results:
+        return None
+    first = results[0]
+    display = str(first.get("display_name", ""))
+    size = None
+    box = first.get("boundingbox")   # [south, north, west, east], as strings
+    if box and len(box) == 4:
+        size = _box_size_m(float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+    return Place(
+        first.get("name") or display.split(",")[0] or query,
+        float(first["lat"]),
+        float(first["lon"]),
+        "OpenStreetMap",
+        address=display,
+        size_m=size,
+    )
+
+
+def _fetch(request: urllib.request.Request) -> bytes:
+    with urllib.request.urlopen(request, timeout=_TIMEOUT_S) as response:
+        return response.read()
+
+
+# ---- all three together ---------------------------------------------------------------------------
+
+
+def find_place(
+    query: str,
+    near: tuple[float, float] | None = None,
+    book: dict[str, dict] | None = None,
+    google_key: str | None = None,
+    fetch=None,
+) -> Place:
+    """Look a place up: coordinates, then the place book, then Google Maps, then OpenStreetMap.
+
+    Raises PlaceLookupError, saying what each source answered, if none of them finds it.
+    `fetch` exists so tests can stand in for the network.
+    """
+    query = query.strip()
+    if not query:
+        raise PlaceLookupError("No place was given.")
+    found = parse_coordinates(query)
+    if found:
+        return found
+    found = from_place_book(query, book if book is not None else load_place_book())
+    if found:
+        return found
+
+    tried = []
+    key = (google_key if google_key is not None else os.environ.get("GOOGLE_MAPS_API_KEY", "")).strip()
+    if key:
+        try:
+            found = from_google(query, key, near, fetch)
+            if found:
+                return found
+            tried.append("Google Maps found nothing")
+        except Exception as exc:  # fall through to OpenStreetMap
+            tried.append(f"Google Maps failed ({type(exc).__name__}: {exc})")
+    else:
+        tried.append("Google Maps not used (no GOOGLE_MAPS_API_KEY)")
+    try:
+        found = from_osm(query, near, fetch)
+        if found:
+            return found
+        tried.append("OpenStreetMap found nothing")
+    except Exception as exc:
+        tried.append(f"OpenStreetMap failed ({type(exc).__name__}: {exc})")
+    raise PlaceLookupError(f"Could not find '{query}': " + "; ".join(tried) + ".")

@@ -1,17 +1,25 @@
 """DimOS blueprints for the swarm.
 
+A blueprint is the recipe for a running system: which modules to start and how
+they are configured. `autoconnect` wires them together, joining every Out
+stream to the In streams with the same name and type, and filling in each
+module's Spec references.
+
 Two are registered (see pyproject.toml), and `dimos list` shows them under
 external blueprints:
 
-  dimos-px4-swarm.swarm-agentic   the fleet + skill server + LLM agent.
+  dimos-px4-swarm.swarm-agentic   the seven swarm modules + skill server + LLM agent.
                                   Talk to it with `dimos humancli`.
-  dimos-px4-swarm.swarm-skills    the fleet + skill server, no LLM.
+  dimos-px4-swarm.swarm-skills    the seven swarm modules + skill server, no LLM.
                                   Call skills by hand: `dimos mcp call swarm_takeoff`.
                                   Needs no API key, so it is the one to debug with.
 
 Settings (environment variables):
   DIMOS_SWARM_COUNT          number of drones (default 3)
   DIMOS_SWARM_BASE_PORT      first drone's MAVLink UDP port (default 14540)
+  DIMOS_SWARM_MAX_RANGE      metres from the takeoff area the swarm may go (default 1000)
+  DIMOS_SWARM_PLACES_FILE    your own named places, JSON (default ~/.config/dimos-px4-swarm/places.json)
+  GOOGLE_MAPS_API_KEY        lets place lookups use Google Maps; without it OpenStreetMap is used
   DIMOS_SWARM_AGENT_MODEL    LLM for the agent, e.g. anthropic:claude-sonnet-5-5 or gpt-4o.
                              Unset: Claude if ANTHROPIC_API_KEY is set, else DimOS's default.
   DIMOS_SWARM_MODEL_FIXTURE  path to a recorded-answers file, for tests without an LLM
@@ -24,10 +32,19 @@ from dimos.agents.agent import Agent
 from dimos.agents.mcp.mcp_server import McpServer
 from dimos.core.coordination.blueprints import autoconnect
 
-from .swarm_module import SwarmModule
+from .modules import (
+    AltitudeLayersModule,
+    FollowLeaderModule,
+    FormationModule,
+    GpsNavigationModule,
+    OrbitModule,
+    PlacesModule,
+    SwarmFleetModule,
+)
 
 _COUNT = int(os.environ.get("DIMOS_SWARM_COUNT", "3"))
 _BASE_PORT = int(os.environ.get("DIMOS_SWARM_BASE_PORT", "14540"))
+_MAX_RANGE = float(os.environ.get("DIMOS_SWARM_MAX_RANGE", "1000"))
 
 SWARM_SYSTEM_PROMPT = f"""\
 You fly a group of {_COUNT} PX4 quadcopters in a simulator as one swarm. Talk naturally
@@ -45,6 +62,18 @@ How the swarm works:
   moves the leader.
 - swarm_orbit circles a point such as a building. Ask for the radius if the user has not
   given one and you cannot tell how big the building is.
+- GPS: swarm_gps reports every drone's latitude and longitude and how good its GPS fix is.
+  swarm_goto_gps flies the group to a latitude and longitude, and swarm_orbit_gps circles
+  one. Use these whenever the user gives or asks for real-world coordinates. Never invent
+  coordinates: use ones the user gave, or ones read from a skill answer.
+- Places: when the user names an address, a street, a landmark, a business or one of their
+  own named spots, use swarm_goto_place or swarm_orbit_place with their words as the place.
+  These look it up on the map (the user's place book, then Google Maps, then OpenStreetMap)
+  and fly there. swarm_find_place looks it up without moving, to check what was found and
+  how far it is. Always tell the user which place the map matched, because a name can
+  match the wrong one. Never guess coordinates for a place from your own knowledge.
+- Before circling a building, check that the altitude layers are above its height. If you
+  do not know the height, ask.
 - swarm_set_altitudes and swarm_set_drone_altitude change heights in any mode.
 - swarm_hold stops everything in place. swarm_return_home brings them back and lands.
 
@@ -68,10 +97,19 @@ def _agent_model() -> str | None:
     return None  # DimOS's own default model
 
 
-_swarm = SwarmModule.blueprint(count=_COUNT, base_port=_BASE_PORT)
+# The seven swarm modules. Only the first one talks to the drones.
+swarm_modules = (
+    SwarmFleetModule.blueprint(count=_COUNT, base_port=_BASE_PORT, max_range=_MAX_RANGE),
+    FormationModule.blueprint(),
+    FollowLeaderModule.blueprint(),
+    AltitudeLayersModule.blueprint(),
+    OrbitModule.blueprint(),
+    GpsNavigationModule.blueprint(),
+    PlacesModule.blueprint(places_file=os.environ.get("DIMOS_SWARM_PLACES_FILE", "")),
+)
 
-# No LLM: skills only.
-swarm_skills = autoconnect(_swarm, McpServer.blueprint())
+# No LLM: the modules and the skill server.
+swarm_skills = autoconnect(*swarm_modules, McpServer.blueprint())
 
 _agent_settings: dict[str, object] = {"system_prompt": SWARM_SYSTEM_PROMPT}
 _model = _agent_model()
@@ -80,5 +118,5 @@ if _model:
 if os.environ.get("DIMOS_SWARM_MODEL_FIXTURE"):
     _agent_settings["model_fixture"] = os.environ["DIMOS_SWARM_MODEL_FIXTURE"]
 
-# The full thing: skills plus an agent you can talk to.
-swarm_agentic = autoconnect(_swarm, McpServer.blueprint(), Agent.blueprint(**_agent_settings))
+# The full thing: the modules, the skill server and an agent you can talk to.
+swarm_agentic = autoconnect(*swarm_modules, McpServer.blueprint(), Agent.blueprint(**_agent_settings))

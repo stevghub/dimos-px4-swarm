@@ -52,3 +52,15 @@ def wrap_180(angle_deg: float) -> float:
 
 def distance(n1: float, e1: float, n2: float, e2: float) -> float:
     return math.hypot(n2 - n1, e2 - e1)
+
+
+def valid_lat_lon(lat: float, lon: float) -> bool:
+    """Is this a real place on earth? (0, 0) is rejected too: it is what a GPS with no fix reports."""
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return False
+    return not (abs(lat) < 1e-9 and abs(lon) < 1e-9)
+
+
+def format_lat_lon(lat: float, lon: float) -> str:
+    """Seven decimal places is about one centimetre, which is all a drone's GPS message carries."""
+    return f"{lat:.7f}, {lon:.7f}"

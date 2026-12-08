@@ -47,6 +47,12 @@ _MASK_NO_YAW = 0b0000_1100_0000_0000
 _OUR_SYSTEM_ID = 245
 _OUR_COMPONENT_ID = 191
 
+# GPS_RAW_INT.fix_type, in words. 3 or more is good enough to navigate by.
+GPS_FIX_NAMES = {
+    0: "no GPS", 1: "no fix", 2: "2D fix", 3: "3D fix", 4: "DGPS", 5: "RTK float", 6: "RTK fixed", 7: "static", 8: "PPP",
+}
+GPS_FIX_3D = 3
+
 _ACK_NAMES = {0: "accepted", 1: "temporarily rejected", 2: "denied", 3: "unsupported", 4: "failed", 5: "in progress"}
 
 
@@ -57,6 +63,10 @@ class DroneState:
     lat: float | None = None          # degrees
     lon: float | None = None          # degrees
     rel_alt: float = 0.0              # metres above this drone's home
+    amsl_alt: float | None = None     # metres above mean sea level
+    gps_fix: int = -1                 # GPS_RAW_INT fix type; -1 = not reported yet
+    satellites: int = -1              # satellites in use; -1 = not reported yet
+    gps_accuracy: float | None = None # the receiver's own estimate of its horizontal error, metres
     vel_north: float = 0.0            # m/s
     vel_east: float = 0.0             # m/s
     vel_down: float = 0.0             # m/s
@@ -77,6 +87,15 @@ class DroneState:
             if main == self.main_mode and (main != PX4_MAIN_AUTO or sub == self.sub_mode):
                 return name
         return f"main={self.main_mode},sub={self.sub_mode}"
+
+    @property
+    def gps_fix_name(self) -> str:
+        return GPS_FIX_NAMES.get(self.gps_fix, "unknown") if self.gps_fix >= 0 else "not reported"
+
+    @property
+    def gps_ok(self) -> bool:
+        """Good enough to navigate by. An unreported fix counts as OK: we then rely on PX4's own checks."""
+        return self.gps_fix < 0 or self.gps_fix >= GPS_FIX_3D
 
     def position_age(self) -> float:
         return time.monotonic() - self.last_position_time if self.last_position_time else float("inf")
@@ -149,6 +168,7 @@ class Px4Link:
                 s = self.state
                 s.lat, s.lon = msg.lat / 1e7, msg.lon / 1e7
                 s.rel_alt = msg.relative_alt / 1000.0
+                s.amsl_alt = msg.alt / 1000.0
                 s.vel_north, s.vel_east, s.vel_down = msg.vx / 100.0, msg.vy / 100.0, msg.vz / 100.0
                 if msg.hdg != 65535:
                     s.heading = msg.hdg / 100.0
@@ -156,6 +176,11 @@ class Px4Link:
             elif kind == "HEARTBEAT":
                 if msg.autopilot != mavutil.mavlink.MAV_AUTOPILOT_INVALID:
                     self._on_heartbeat(msg)
+            elif kind == "GPS_RAW_INT":
+                self.state.gps_fix = int(msg.fix_type)
+                self.state.satellites = int(msg.satellites_visible) if msg.satellites_visible != 255 else -1
+                h_acc = getattr(msg, "h_acc", 0)   # millimetres; 0 when the receiver does not say
+                self.state.gps_accuracy = h_acc / 1000.0 if h_acc else None
             elif kind == "EXTENDED_SYS_STATE":
                 self.state.landed = msg.landed_state == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND
             elif kind == "HOME_POSITION":
@@ -280,6 +305,14 @@ class Px4Link:
         self._outbox.put(
             _PendingCommand(
                 mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, (float(mavutil.mavlink.MAVLINK_MSG_ID_HOME_POSITION),)
+            )
+        )
+
+    def request_message(self, message_id: int, hz: float) -> None:
+        """Ask PX4 to send a message regularly on this link (it does not send everything by default)."""
+        self._outbox.put(
+            _PendingCommand(
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, (float(message_id), 1_000_000.0 / hz)
             )
         )
 

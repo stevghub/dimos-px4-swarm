@@ -5,6 +5,7 @@ back are still separated by height. The fleet lands once all have arrived.
 """
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from .. import geo
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from ..fleet import Fleet
 
 _ARRIVED_WITHIN_M = 0.8
+_ARRIVED_BELOW_SPEED = 0.4   # m/s
+_ARRIVED_FOR_S = 1.0         # how long both must stay true
 
 
 class GoHome(Behavior):
@@ -21,12 +24,22 @@ class GoHome(Behavior):
 
     def __init__(self) -> None:
         self._done = False
+        self._good_for = 0.0
 
     def targets(self, fleet: Fleet, dt: float) -> list[Target]:
         out = [Target(north, east, fleet.altitudes[i]) for i, (north, east) in enumerate(fleet.home)]
-        self._done = all(
-            geo.distance(*fleet.position(i)[:2], t.north, t.east) <= _ARRIVED_WITHIN_M for i, t in enumerate(out)
+        # "Arrived" means over the takeoff point AND stopped, for a full second.
+        # Being close is not enough: a drone coming in fast passes over its home
+        # point on the way to overshooting it. (Flight testing caught exactly that:
+        # the old check said "home" while the drones were still doing 3 m/s.)
+        here = all(
+            geo.distance(*fleet.position(i)[:2], t.north, t.east) <= _ARRIVED_WITHIN_M
+            and math.hypot(*fleet.velocity(i)) <= _ARRIVED_BELOW_SPEED
+            for i, t in enumerate(out)
         )
+        self._good_for = self._good_for + dt if here else 0.0
+        if self._good_for >= _ARRIVED_FOR_S:
+            self._done = True   # stays true: a later wobble does not un-arrive the fleet
         return out
 
     def finished(self) -> bool:
