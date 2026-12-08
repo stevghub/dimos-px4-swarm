@@ -48,7 +48,9 @@ logger = setup_logger()
 
 MIN_SPACING_M = 3.0
 MAX_SPACING_M = 50.0
-SETTLE_WAIT_S = 25.0     # how long a skill waits for the drones before reporting back
+HEIGHT_MODES = ("stacked", "level")
+LEVEL_MIN_SPACING_M = 4.0   # at one height, drones closer than this risk the proximity safety stop
+SETTLE_WAIT_S = 3.0      # how long a skill waits for the drones before answering; flying carries on afterwards
 _STATE_HZ = 5.0
 
 
@@ -246,7 +248,7 @@ class SwarmFleetModule(Module):
         return self._snapshot()
 
     @rpc
-    def fleet_formation(self, shape: str, spacing: float, heading: float) -> str:
+    def fleet_formation(self, shape: str, spacing: float, heading: float, heights: str = "", altitude: float = 0.0) -> str:
         problem = self._not_flying()
         if problem:
             return problem
@@ -255,8 +257,29 @@ class SwarmFleetModule(Module):
             return f"Refused: unknown shape '{shape}'. Choose from: {', '.join(SHAPES)}."
         if not MIN_SPACING_M <= spacing <= MAX_SPACING_M:
             return f"Refused: spacing must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
-        self.fleet.set_behavior(Formation(shape, float(spacing), float(heading)))
-        return f"Forming '{shape}' with {spacing:g} m spacing, facing {heading % 360:.0f}."
+        heights = str(heights).strip().lower()
+        if heights not in HEIGHT_MODES:
+            return (
+                "Refused: ask the user first. Do they want the formation STACKED (each drone at its own "
+                "height, one above the other) or LEVEL (all drones at one height, flat when seen from above)? "
+                "Then call swarm_formation again with heights='stacked' or heights='level'."
+            )
+        if altitude and not altitude_layers.MIN_ALTITUDE_M <= altitude <= altitude_layers.MAX_ALTITUDE_M:
+            return f"Refused: altitude must be {altitude_layers.MIN_ALTITUDE_M:g} to {altitude_layers.MAX_ALTITUDE_M:g} m."
+        level = heights == "level"
+        if level and spacing < LEVEL_MIN_SPACING_M:
+            return (
+                f"Refused: a level formation needs at least {LEVEL_MIN_SPACING_M:g} m between drones, because at one "
+                "height the proximity safety stop fires when two drones come within about 2 m."
+            )
+        mode = self.fleet.form(Formation(shape, float(spacing), float(heading)), level, float(altitude) or None)
+        if not level:
+            return f"Forming '{shape}', stacked, with {spacing:g} m spacing, facing {heading % 360:.0f}."
+        return (
+            f"Forming '{shape}', level, with {spacing:g} m spacing, facing {heading % 360:.0f}. The drones fly to their "
+            "places at separate heights first and come to one height once everyone has arrived, so this takes "
+            "a little longer. Other commands can be given meanwhile and cancel the levelling."
+        )
 
     @rpc
     def fleet_turn(self, heading: float) -> str:
@@ -376,12 +399,29 @@ class SwarmFleetModule(Module):
         ok, warning = altitude_layers.check(list(altitudes), self.fleet.count)
         if not ok:
             return f"Refused: {warning}"
+        blocker = self.fleet.level_blocker([float(a) for a in altitudes])
+        if blocker:
+            return f"Refused: not now, {blocker}."
         self.fleet.set_altitudes([float(a) for a in altitudes])
         lead = "Altitude layers set to " + ", ".join(f"{a:g} m" for a in altitudes) + "."
+        if altitude_layers.shares_height([float(a) for a in altitudes]):
+            warning = (
+                "The drones will share one height. That is safe only while they hold this shape or keep circling; "
+                "any other command separates them again first."
+            )
         return f"{lead} {warning}".strip()
 
     @rpc
-    def fleet_orbit(self, north: float, east: float, radius: float, laps: float, speed: float, clockwise: bool) -> str:
+    def fleet_orbit(
+        self,
+        north: float,
+        east: float,
+        radius: float,
+        laps: float,
+        speed: float,
+        clockwise: bool,
+        climb_first: list[float] | None = None,
+    ) -> str:
         problem = self._not_flying()
         if problem:
             return problem
@@ -391,14 +431,25 @@ class SwarmFleetModule(Module):
         refused = self._too_far(north, east, margin=radius)
         if refused:
             return refused
+        if laps < 0:
+            return "Refused: laps cannot be negative. Use 0 to circle until told to stop."
         speed = max(0.5, min(float(speed), self.fleet.max_speed - 1.0))
-        self.fleet.set_behavior(Orbit((float(north), float(east)), float(radius), speed, float(laps), bool(clockwise)))
+        orbit = Orbit((float(north), float(east)), float(radius), speed, float(laps), bool(clockwise))
+        if climb_first:
+            ok, warning = altitude_layers.check([float(a) for a in climb_first], self.fleet.count)
+            if not ok:
+                return f"Refused: {warning}"
+            self.fleet.climb_then([float(a) for a in climb_first], orbit)
+        else:
+            self.fleet.set_behavior(orbit)
         lap_time = 2 * 3.14159 * radius / speed
         centre = geo.format_lat_lon(*self.fleet.to_lat_lon(north, east))
-        return (
-            f"Joining a {radius:g} m circle round {north:+.0f} m north, {east:+.0f} m east (GPS {centre}). "
-            f"{laps:g} lap(s) at {speed:g} m/s take about {lap_time * laps:.0f} s once all drones are on the circle."
+        how_long = (
+            "They keep circling until told otherwise."
+            if laps <= 0
+            else f"{laps:g} lap(s) at {speed:g} m/s take about {lap_time * laps:.0f} s once all drones are on the circle."
         )
+        return f"Joining a {radius:g} m circle round {north:+.0f} m north, {east:+.0f} m east (GPS {centre}). {how_long}"
 
     # ---- skills: whole-fleet actions -----------------------------------------------
 
@@ -425,8 +476,10 @@ class SwarmFleetModule(Module):
     @skill
     def swarm_wait(self, seconds: float = 30.0) -> str:
         """Wait until every drone has arrived (or the time is up), then report where they are.
-        Use this between the steps of a multi-step plan after a long move or orbit, which
-        otherwise answer before the drones get there. It returns as soon as they have arrived.
+        Use this ONLY between two steps of one request where the second step needs the first
+        finished (for example "go 40 m north, then orbit"). Never as the last step of a request,
+        and never while an orbit is meant to keep going: the user cannot give new commands while
+        this runs. It returns as soon as the drones have arrived.
 
         Args:
             seconds: the longest to wait, in seconds (1 to 60)
@@ -477,10 +530,7 @@ class SwarmFleetModule(Module):
             return answer
         assert self.fleet is not None
         eta = geo.distance(0.0, 0.0, north, east) / 2.5
-        if eta > SETTLE_WAIT_S:
-            return f"{answer} About {eta:.0f} s; call swarm_status to follow progress.\n{self.fleet.status_text()}"
-        time.sleep(min(eta, SETTLE_WAIT_S))
-        return self._report(answer)
+        return self._report(f"{answer} About {eta:.0f} s.")
 
     @skill
     def swarm_hold(self) -> str:

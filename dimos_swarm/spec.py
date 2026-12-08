@@ -21,7 +21,9 @@ from .messages import SwarmState
 class SwarmFleetSpec(Spec, Protocol):
     def fleet_state(self) -> SwarmState: ...
 
-    def fleet_formation(self, shape: str, spacing: float, heading: float) -> str: ...
+    def fleet_formation(
+        self, shape: str, spacing: float, heading: float, heights: str = "", altitude: float = 0.0
+    ) -> str: ...
 
     def fleet_turn(self, heading: float) -> str: ...
 
@@ -38,7 +40,14 @@ class SwarmFleetSpec(Spec, Protocol):
     def fleet_set_altitudes(self, altitudes: list[float]) -> str: ...
 
     def fleet_orbit(
-        self, north: float, east: float, radius: float, laps: float, speed: float, clockwise: bool
+        self,
+        north: float,
+        east: float,
+        radius: float,
+        laps: float,
+        speed: float,
+        clockwise: bool,
+        climb_first: list[float] | None = None,
     ) -> str: ...
 
 

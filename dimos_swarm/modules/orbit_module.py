@@ -37,7 +37,7 @@ class OrbitModule(SwarmSkillModule):
             north: centre of the circle, metres north of drone 1's takeoff point
             east: centre of the circle, metres east of drone 1's takeoff point
             radius: radius of the circle in metres (at least 5)
-            laps: how many times to go round before stopping
+            laps: how many times to go round before stopping; 0 means keep circling until told otherwise
             speed: speed along the circle in m/s
             clockwise: True for clockwise seen from above, False for counter-clockwise
         """
@@ -63,7 +63,7 @@ class OrbitModule(SwarmSkillModule):
             latitude: centre of the circle, degrees, positive north
             longitude: centre of the circle, degrees, positive east
             radius: radius of the circle in metres (at least 5); choose one larger than the building
-            laps: how many times to go round before stopping
+            laps: how many times to go round before stopping; 0 means keep circling until told otherwise
             speed: speed along the circle in m/s
             clockwise: True for clockwise seen from above, False for counter-clockwise
         """

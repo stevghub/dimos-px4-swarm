@@ -30,7 +30,7 @@ from ..spec import SwarmFleetSpec, refused
 
 logger = setup_logger()
 
-SETTLE_WAIT_S = 25.0   # how long a skill waits for the drones to arrive before answering
+SETTLE_WAIT_S = 3.0    # how long a skill waits for the drones before answering; they keep flying after it
 
 
 class SwarmSkillModule(Module):
@@ -93,7 +93,7 @@ class SwarmSkillModule(Module):
                     break
                 time.sleep(0.1)
             if not arrived:
-                note = " Still moving into place; call swarm_status to check."
+                note = " Under way; the drones keep flying while you give the next command."
         else:
             time.sleep(0.5)   # let one fresh snapshot arrive, so the report shows the new behaviour
         state = self._state if self._state is not None and self._state.stamp >= sent else self._fleet.fleet_state()

@@ -220,7 +220,7 @@ class PlacesModule(SwarmSkillModule):
         Args:
             place: an address, a place name, or "latitude, longitude"
             radius: radius of the circle in metres; 0 = choose from the building's outline (25 m if unknown)
-            laps: how many times to go round before stopping
+            laps: how many times to go round before stopping; 0 means keep circling until told otherwise
             speed: speed along the circle in m/s
             clockwise: True for clockwise seen from above, False for counter-clockwise
             height: the roof height in metres if the user gave it; 0 = look it up
@@ -249,6 +249,7 @@ class PlacesModule(SwarmSkillModule):
         # Fly above the roof. The climb happens BEFORE the circle starts, because the first
         # leg of the circle may pass over the building.
         layers = list(state.altitudes)
+        raised: list[float] | None = None
         if found.height_m is None:
             sentence += (
                 f" HEIGHT UNKNOWN: the map has no roof height here. The altitude layers are "
@@ -263,18 +264,12 @@ class PlacesModule(SwarmSkillModule):
                         f"{sentence} Refused: clearing a {found.height_m:.0f} m roof needs layers up to "
                         f"{max(raised):.0f} m, above the {altitude_layers.MAX_ALTITUDE_M:g} m limit."
                     )
-                answer = self._fleet.fleet_set_altitudes(raised)
-                if refused(answer):
-                    return f"{sentence} {answer}"
-                sentence += f" Climbing to {min(raised):g}-{max(raised):g} m first, to clear the roof."
-                climbed = self._report(sentence, wait=True)
-                if not self._latest().settled:
-                    return f"{climbed}\nThey are still climbing, so the circle has not started. Call swarm_wait, then repeat this command."
+                sentence += f" Climbing to {min(raised):g}-{max(raised):g} m first, to clear the roof; the circle starts once they are there."
             else:
                 sentence += f" The layers ({min(layers):g}+ m) already clear the roof."
 
         sentence += " " + self._show_street_view(found)
-        answer = self._fleet.fleet_orbit(north, east, chosen, float(laps), float(speed), bool(clockwise))
+        answer = self._fleet.fleet_orbit(north, east, chosen, float(laps), float(speed), bool(clockwise), raised)
         if refused(answer):
             return f"{sentence} {answer}"
         return self._report(f"{sentence} {answer} Call swarm_status to follow progress.", wait=False)

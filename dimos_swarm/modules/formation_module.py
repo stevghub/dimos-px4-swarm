@@ -18,7 +18,14 @@ class FormationModule(SwarmSkillModule):
     """Skills: swarm_formation, swarm_turn."""
 
     @skill
-    def swarm_formation(self, shape: str = "vee", spacing: float = 6.0, heading: float = 0.0) -> str:
+    def swarm_formation(
+        self,
+        shape: str = "vee",
+        spacing: float = 6.0,
+        heading: float = 0.0,
+        heights: str = "",
+        altitude: float = 0.0,
+    ) -> str:
         """Put the drones into a formation around where the group is now. The formation
         then moves with swarm_move and turns with swarm_turn.
 
@@ -26,17 +33,27 @@ class FormationModule(SwarmSkillModule):
         echelon (diagonal), ring (evenly round a circle; three drones make a triangle),
         x (drone 1 in the centre, others on diagonal arms; a full X needs five drones).
 
+        `heights` is required and the user must choose it: ask them if they have not said.
+        "stacked" keeps every drone at its own height, so the shape is seen from the side
+        as a staircase. "level" puts all drones at one height, so the shape is flat when
+        seen from above; they arrive at separate heights first and come to one height
+        once everyone is in place.
+
         Args:
             shape: one of line, column, vee, echelon, ring, x
-            spacing: metres between neighbouring drones (3 to 50)
+            spacing: metres between neighbouring drones (3 to 50; a level formation needs 4 or more)
             heading: compass direction the formation faces, in degrees (0 north, 90 east)
+            heights: "stacked" (each drone at its own height) or "level" (all at one height). Ask the user.
+            altitude: for a level formation, the one height in metres; 0 keeps the group's average height
         """
         shape = str(shape).strip().lower()
         if shape not in SHAPES:
             return f"Refused: unknown shape '{shape}'. Choose from: {', '.join(SHAPES)}."
         if not MIN_SPACING_M <= spacing <= MAX_SPACING_M:
             return f"Refused: spacing must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
-        return self._report(self._fleet.fleet_formation(shape, float(spacing), float(heading)))
+        return self._report(
+            self._fleet.fleet_formation(shape, float(spacing), float(heading), str(heights), float(altitude))
+        )
 
     @skill
     def swarm_turn(self, heading: float = 0.0) -> str:

@@ -197,8 +197,8 @@ class StubFleet:
         self.calls.append(("altitudes", list(layers)))
         return self.answer
 
-    def fleet_orbit(self, north, east, radius, laps, speed, clockwise):
-        self.calls.append(("orbit", round(radius)))
+    def fleet_orbit(self, north, east, radius, laps, speed, clockwise, climb_first=None):
+        self.calls.append(("orbit", round(radius), None if climb_first is None else list(climb_first)))
         return f"Circling at {radius:g} m."
 
 
@@ -222,15 +222,17 @@ def tower(height, reach=30.0):
 def test_a_tall_building_makes_the_drones_climb_before_the_circle_starts():
     module = make_module(tower(40.0))
     answer = module.swarm_orbit_place("Tower")
-    assert module._fleet.calls[0] == ("altitudes", [50.0, 53.0, 56.0])     # 40 m roof + 10 m, same 3 m steps
-    assert module._fleet.calls[1] == ("orbit", 42)                          # 30 m reach + 12 m margin
+    # One call: the fleet climbs to 40 m roof + 10 m (same 3 m steps) and starts the circle once there,
+    # so the agent is not held up for the climb.
+    assert module._fleet.calls == [("orbit", 42, [50.0, 53.0, 56.0])]      # 30 m reach + 12 m margin
     assert "Street view shown" in answer
+    assert "Climbing to 50-56 m first" in answer
 
 
 def test_layers_that_already_clear_the_roof_are_left_alone():
     module = make_module(tower(12.0), layers=(30.0, 33.0, 36.0))
     answer = module.swarm_orbit_place("Tower")
-    assert [c[0] for c in module._fleet.calls] == ["orbit"]
+    assert module._fleet.calls == [("orbit", 42, None)]
     assert "already clear the roof" in answer
 
 
@@ -238,13 +240,13 @@ def test_an_unknown_height_is_flagged_and_the_layers_are_not_guessed_at():
     module = make_module(tower(None))
     answer = module.swarm_orbit_place("Tower")
     assert "HEIGHT UNKNOWN" in answer
-    assert [c[0] for c in module._fleet.calls] == ["orbit"]
+    assert module._fleet.calls == [("orbit", 42, None)]
 
 
 def test_a_height_from_the_user_beats_the_map():
     module = make_module(tower(8.0))
     module.swarm_orbit_place("Tower", height=60.0)
-    assert module._fleet.calls[0] == ("altitudes", [70.0, 73.0, 76.0])
+    assert module._fleet.calls[0][2] == [70.0, 73.0, 76.0]
 
 
 def test_a_roof_too_high_to_clear_is_refused_and_nothing_moves():
@@ -252,13 +254,6 @@ def test_a_roof_too_high_to_clear_is_refused_and_nothing_moves():
     answer = module.swarm_orbit_place("Tower")
     assert answer.startswith("Refused") or "Refused:" in answer
     assert module._fleet.calls == []
-
-
-def test_the_circle_waits_if_the_drones_are_still_climbing():
-    module = make_module(tower(40.0), settled=False)
-    answer = module.swarm_orbit_place("Tower")
-    assert [c[0] for c in module._fleet.calls] == ["altitudes"]            # no orbit yet
-    assert "still climbing" in answer and "swarm_wait" in answer
 
 
 def test_nothing_is_changed_while_the_drones_are_on_the_ground():

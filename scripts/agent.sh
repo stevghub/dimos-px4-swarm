@@ -4,7 +4,7 @@
 #   ./scripts/agent.sh             fleet + skills + LLM agent. Talk to it with:  ./scripts/agent.sh cli
 #   ./scripts/agent.sh --no-llm    fleet + skills only, no API key needed. Drive it with:
 #                                    ./scripts/agent.sh call swarm_takeoff
-#                                    ./scripts/agent.sh call swarm_formation shape=x spacing=6
+#                                    ./scripts/agent.sh call swarm_formation shape=x spacing=6 heights=stacked
 #   ./scripts/agent.sh cli         open the Human CLI (in a second terminal)
 #   ./scripts/agent.sh call NAME [key=value ...]    call one skill by hand
 #   ./scripts/agent.sh stop        stop DimOS

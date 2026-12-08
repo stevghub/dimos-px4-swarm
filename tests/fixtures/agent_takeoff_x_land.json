@@ -10,7 +10,7 @@
     {
       "content": "",
       "tool_calls": [
-        {"name": "swarm_formation", "args": {"shape": "x", "spacing": 6, "heading": 0}, "id": "call_formation_1", "type": "tool_call"}
+        {"name": "swarm_formation", "args": {"shape": "x", "spacing": 6, "heading": 0, "heights": "stacked"}, "id": "call_formation_1", "type": "tool_call"}
       ]
     },
     {"content": "The swarm is in the x formation: drone 1 in the centre and two front arms.", "tool_calls": []},

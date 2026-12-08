@@ -39,10 +39,12 @@ class Orbit(Behavior):
     ) -> None:
         if radius < MIN_RADIUS_M:
             raise ValueError(f"Radius must be at least {MIN_RADIUS_M:g} m.")
+        if laps < 0:
+            raise ValueError("Laps cannot be negative. Use 0 to circle until told to stop.")
         self.center = center
         self.radius = radius
         self.speed = speed
-        self.laps = laps
+        self.laps = laps                  # 0 means: keep circling until the user says otherwise
         self.clockwise = clockwise
         self.phase = "joining"
         self.turned = 0.0       # radians travelled round the circle so far
@@ -64,8 +66,8 @@ class Orbit(Behavior):
             self.phase = "orbiting"
         now_speed = 0.0
         if self.phase == "orbiting":
-            total = self.laps * 2 * math.pi
-            left_m = (total - self.turned) * self.radius          # metres of circle still to fly
+            total = self.laps * 2 * math.pi if self.laps > 0 else math.inf
+            left_m = (total - self.turned) * self.radius          # metres of circle still to fly (infinite when endless)
             # Ease in from rest and ease out before the last lap ends.
             now_speed = min(self.speed, self._speed_now + self.accel * dt, math.sqrt(2.0 * self.accel * max(left_m, 0.0)))
             now_speed = max(now_speed, 0.2)                       # keep creeping so the lap always completes
@@ -111,5 +113,6 @@ class Orbit(Behavior):
         way = "clockwise" if self.clockwise else "counter-clockwise"
         return (
             f"orbit {way} round {self.center[0]:+.1f} m north {self.center[1]:+.1f} m east, "
-            f"radius {self.radius:g} m, {self.phase}, {self.laps_done():.2f} of {self.laps:g} laps"
+            f"radius {self.radius:g} m, {self.phase}, "
+            + (f"{self.laps_done():.2f} laps so far, until told to stop" if self.laps <= 0 else f"{self.laps_done():.2f} of {self.laps:g} laps")
         )

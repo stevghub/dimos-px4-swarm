@@ -21,6 +21,31 @@ def stacked(base: float, step: float, count: int) -> list[float]:
     return [base + step * i for i in range(count)]
 
 
+LEVEL_WITHIN_M = 1.0     # two drones this close in height count as being at the same height
+
+
+def shares_height(altitudes: list[float]) -> bool:
+    """Are any two drones at (about) the same height? True for a level formation."""
+    ordered = sorted(altitudes)
+    return any(b - a < LEVEL_WITHIN_M for a, b in zip(ordered, ordered[1:]))
+
+
+def spread(altitudes: list[float], step: float = 3.0) -> list[float]:
+    """Separate layers around the same average height: the way out of "all at one height".
+
+    The drones keep their order (the lowest stays lowest) so nobody has to cross
+    another's height to get there.
+    """
+    count = len(altitudes)
+    mean = sum(altitudes) / count
+    order = sorted(range(count), key=lambda i: (altitudes[i], i))
+    base = max(MIN_ALTITUDE_M + 1.0, mean - step * (count - 1) / 2)
+    layers = [0.0] * count
+    for rank, i in enumerate(order):
+        layers[i] = base + step * rank
+    return layers
+
+
 def check(altitudes: list[float], count: int) -> tuple[bool, str]:
     """Are these altitudes usable? Returns (ok, message). The message may be a warning."""
     if len(altitudes) != count:

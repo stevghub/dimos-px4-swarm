@@ -19,8 +19,11 @@ class AltitudeLayersModule(SwarmSkillModule):
     @skill
     def swarm_set_altitudes(self, altitude: float = 10.0, step: float = 3.0) -> str:
         """Give every drone its own height: drone 1 at `altitude`, each next drone `step`
-        metres higher. Use a negative step to stack them downward instead. This applies to
-        whatever the swarm is doing (formation, following, orbiting).
+        metres higher. Use a negative step to stack them downward instead, or a step of 0 to put
+        all drones at one height. This applies on top of whatever the swarm is doing and does
+        not interrupt it: an orbit keeps turning while the heights change. Drones may only
+        share a height in a formation that has arrived, an orbit, or a hover; otherwise this
+        refuses and says why.
 
         Args:
             altitude: height of drone 1 in metres (2 to 120)
@@ -30,7 +33,7 @@ class AltitudeLayersModule(SwarmSkillModule):
         if not state.connected:
             return state.text
         layers = altitude_layers.stacked(float(altitude), float(step), state.count)
-        return self._report(self._fleet.fleet_set_altitudes(layers), wait=state.flying)
+        return self._report(self._fleet.fleet_set_altitudes(layers), wait=False)
 
     @skill
     def swarm_set_drone_altitude(self, drone: int = 1, altitude: float = 10.0) -> str:
@@ -47,4 +50,4 @@ class AltitudeLayersModule(SwarmSkillModule):
             return f"Refused: drone must be between 1 and {state.count}."
         layers = list(state.altitudes)        # the other drones keep the layers they have now
         layers[int(drone) - 1] = float(altitude)
-        return self._report(self._fleet.fleet_set_altitudes(layers), wait=state.flying)
+        return self._report(self._fleet.fleet_set_altitudes(layers), wait=False)

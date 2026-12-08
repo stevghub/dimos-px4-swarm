@@ -124,7 +124,7 @@ Then pick how to drive it.
 ./scripts/agent.sh --no-llm
 # in another terminal:
 ./scripts/agent.sh call swarm_takeoff
-./scripts/agent.sh call swarm_formation shape=x spacing=6
+./scripts/agent.sh call swarm_formation shape=x spacing=6 heights=stacked
 ./scripts/agent.sh call swarm_gps
 ./scripts/agent.sh call swarm_find_place place="454 Natoma Street, San Francisco"
 ./scripts/agent.sh call swarm_orbit_place place="the test tower"
@@ -222,7 +222,38 @@ to the end without asking between steps. It stops, and says which step and why, 
 safety stop is reported, two drones are closer than about 3 m, a battery is under 30% or a drone is in a failsafe, a
 GPS fix is poor, a move would leave the allowed range, a building's height is unknown, a place match looks wrong,
 or a step cannot be done at all. These are instructions to the model, so they are followed by judgement, not
-enforced in code. `swarm_wait` lets it wait for a long leg to finish before the next step.
+enforced in code. `swarm_wait` is for the one case where the next step needs the last one finished ("go 40 m north,
+*then* orbit"); it is not used after the last step.
+
+**You can type while the drones fly.** Skills answer within about 3 seconds and the drones carry on, so the Human CLI
+is free again straight away. A new command replaces or adds to what is flying. The two that combine rather than
+replace are the ones on separate controls: heights (`swarm_set_altitudes`) apply on top of whatever is flying, so an
+orbit keeps turning while you change heights. `swarm_orbit` with `laps=0` circles until you say otherwise.
+What still takes time is the *model* (a few seconds per message); the agent handles one message at a time, so
+messages typed while it is thinking wait their turn. That is how DimOS's agent works, not something this package can
+change.
+
+## Stacked or level
+
+Every formation is one of:
+
+- **stacked**: each drone at its own height (10, 13, 16 m by default). Crossing paths pass over and under each other.
+- **level**: all drones at one height, so the shape is flat from above.
+
+When you ask for a formation without saying which, the agent asks one question: *"Stacked (each drone at its own
+height) or level (all at one height, flat from above)?"* This is also enforced in code: `swarm_formation` refuses
+until `heights` is `stacked` or `level`.
+
+A level formation is built in steps, because at one height two drones whose straight-line routes cross would collide
+(your flight test 001 showed the safety stop firing on exactly this): drones separate in height if they were level,
+fly to their places at separate heights, and come to one height only when everyone has arrived. Any command you give
+meanwhile cancels the levelling. Rules that follow from it:
+
+- Level needs at least 4 m between drones (at one height the safety stop fires when two come within about 2 m).
+- One height is allowed only in a formation that has arrived, in an orbit once everyone is on the circle, or hovering.
+  Asking for it while following, or before a formation has arrived, is refused with the reason.
+- From level, any other behaviour (orbit, follow, a different shape) first moves the drones to separate heights.
+- `swarm_set_altitudes step=0` puts all drones at one height. During an orbit that is allowed and the orbit keeps turning.
 
 ## A fixed camera on every drone, looking down
 
@@ -286,15 +317,15 @@ Things to know:
 | Skill | What it does |
 |---|---|
 | `swarm_takeoff(altitude, step)` | Arm and climb; drone 1 at `altitude`, each next drone `step` metres higher |
-| `swarm_formation(shape, spacing, heading)` | Form a shape around where the group is |
+| `swarm_formation(shape, spacing, heading, heights, altitude)` | Form a shape around where the group is. `heights` is `stacked` or `level` and is required (the agent asks) |
 | `swarm_move(north, east)` | Move the formation, or the leader in follow mode, by metres |
 | `swarm_turn(heading)` | Turn the formation to a compass heading |
 | `swarm_follow_leader(leader, gap, layout)` | One drone leads, the rest fly the path it flew, in `column`, `vee`, `echelon` or `line` |
 | `swarm_follow_layout(layout, gap)` | Change where the followers sit while following |
 | `swarm_follow_slot(drone, behind, right)` | Put one follower exactly where you want it: metres behind the leader's path, metres to its right |
-| `swarm_set_altitudes(altitude, step)` | New altitude layers for all drones |
+| `swarm_set_altitudes(altitude, step)` | New altitude layers for all drones, on top of whatever is flying; `step=0` is one height |
 | `swarm_set_drone_altitude(drone, altitude)` | Change one drone's height |
-| `swarm_orbit(north, east, radius, laps, speed, clockwise)` | Circle a point given in metres |
+| `swarm_orbit(north, east, radius, laps, speed, clockwise)` | Circle a point given in metres; `laps=0` circles until told otherwise |
 | `swarm_orbit_gps(latitude, longitude, radius, ...)` | Circle a GPS coordinate |
 | `swarm_orbit_place(place, radius, ..., height)` | Circle an address or building: radius from its outline, climbs above the roof first, shows a Street View photo |
 | `swarm_street_view(place)` | Show a Street View photo of an address in the viewer; does not move |
@@ -305,7 +336,7 @@ Things to know:
 | `swarm_hold()` | Stop and hover |
 | `swarm_return_home()` | Fly back above the takeoff points and land |
 | `swarm_land()` | Land where they are |
-| `swarm_wait(seconds)` | Wait until every drone has arrived, then report; used between steps of a plan |
+| `swarm_wait(seconds)` | Wait until every drone has arrived, then report; only between two steps where the second needs the first finished. Blocks the agent while it runs |
 | `swarm_status()` | Real position, altitude, mode, battery and coordinate of every drone, and the closest pair |
 | `swarm_connect()` | Retry the connection |
 
@@ -327,7 +358,7 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 
 ## Safety
 
-- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. If you put drones on the same height, you are told that protection is gone.
+- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. Drones may share a height only in the cases under "Stacked or level" above.
 - **Separation stop.** If two airborne drones on the same layer get within 2 m, or are closing fast enough to get there within 1.5 s, the whole fleet freezes in place and the next skill answer says `SAFETY STOP`. Give any new command to carry on.
 - **Lost drone.** No position from a drone for 2 s freezes the others where they are. Landing then lands the drones it can reach and reports the one it cannot; that drone is left to PX4's own failsafe.
 - **GPS.** Takeoff is refused without a 3D fix on every drone.

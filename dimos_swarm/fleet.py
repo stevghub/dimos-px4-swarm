@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from pymavlink import mavutil
 
-from . import geo
+from . import altitude_layers, geo
 from .altitude_layers import stacked
 from .behaviors.base import Behavior, Hold, Target
 from .px4_link import Px4Link
@@ -88,6 +88,7 @@ class Fleet:
         self._running = False
         self._thread: threading.Thread | None = None
         self._last_targets: list[Target] = []
+        self._plan_serial = 0            # bumped by every command; a slow multi-step plan stops when it moves
         self.tick_count = 0
         self.worst_tick_s = 0.0
 
@@ -340,10 +341,139 @@ class Fleet:
             return list(self._last_targets)
 
     def set_behavior(self, behavior: Behavior) -> None:
+        """Switch to a new behaviour. This is a command from the user, so it also ends any plan still under way.
+
+        If drones are at one height (a level formation) and the new behaviour moves them along
+        paths that can cross, they are first given separate heights again: at one height, crossing
+        paths are a collision, not a fly-over.
+        """
+        with self._lock:
+            self._plan_serial += 1
+            if not isinstance(behavior, Hold) and altitude_layers.shares_height(self.altitudes):
+                self.altitudes = altitude_layers.spread(self.altitudes)
+                self._event(
+                    "Drones were at one height; moved them to separate heights "
+                    f"({', '.join(f'{a:.0f}' for a in self.altitudes)} m) before changing what they do."
+                )
+            self._apply_behavior(behavior)
+
+    def _apply_behavior(self, behavior: Behavior) -> None:
         with self._lock:
             behavior.start(self)
             self.behavior = behavior
             self._last_targets = behavior.targets(self, 0.0)
+
+    def level_blocker(self, altitudes: list[float]) -> str | None:
+        """Why these heights cannot be set right now, or None.
+
+        Drones at one height are only safe while they keep a rigid shape: a formation that has
+        arrived, an orbit once everyone is on the circle, or just hovering. While they are
+        still flying to their places, or following a path, their routes can cross and at one
+        height that is a collision.
+        """
+        from .behaviors.formation import Formation
+        from .behaviors.orbit import Orbit
+
+        if not altitude_layers.shares_height(altitudes):
+            return None
+        with self._lock:
+            behavior = self.behavior
+            if isinstance(behavior, Orbit):
+                if behavior.phase == "joining":
+                    return "the drones are still flying to the circle; wait until they are all on it"
+                return None
+            if isinstance(behavior, Formation):
+                if self.settled(horizontal=1.0):
+                    return None
+                return "the formation is still moving into place; wait until it has arrived"
+            if isinstance(behavior, Hold) and not getattr(behavior, "safety", False):
+                return None
+        return "drones can only share a height in a formation that has arrived, an orbit, or a hover"
+
+    def form(self, formation: Behavior, level: bool, altitude: float | None = None) -> str:
+        """Start a formation, stacked (own heights) or level (one height), without holding the caller up.
+
+        Level needs care: drones fly straight to their new places, and at one height crossing
+        paths collide. So a level formation is built in steps, on a background thread:
+          1. if drones are at one height now, give them separate heights;
+          2. fly the shape, still at separate heights;
+          3. once everyone has arrived, bring them all to the one height.
+        Any new command in the meantime cancels the steps that have not happened yet.
+        """
+        with self._lock:
+            self._plan_serial += 1
+            serial = self._plan_serial
+            needs_spread = altitude_layers.shares_height(self.altitudes)
+            target = float(altitude) if altitude else sum(self.altitudes) / self.count
+            if not level and not needs_spread:
+                self._apply_behavior(formation)
+                return "stacked"
+        threading.Thread(
+            target=self._form_steps, args=(serial, formation, level, target, needs_spread), name="fleet-form", daemon=True
+        ).start()
+        return "level" if level else "stacked"
+
+    def _form_steps(self, serial: int, formation: Behavior, level: bool, target: float, spread_first: bool) -> None:
+        try:
+            if spread_first:
+                with self._lock:
+                    if self._plan_serial != serial:
+                        return
+                    self.altitudes = altitude_layers.spread(self.altitudes)
+                if not self._wait_plan(serial, self._at_layers, 20.0):
+                    return
+            with self._lock:
+                if self._plan_serial != serial:
+                    return
+                self._apply_behavior(formation)
+            if not level:
+                return
+            if not self._wait_plan(serial, lambda: self.settled(horizontal=1.0), 90.0):
+                return
+            with self._lock:
+                if self._plan_serial != serial:
+                    return
+                self.altitudes = [target] * self.count
+            self._event(f"Formation arrived; bringing all drones to one height, {target:.0f} m.")
+        except Exception as exc:  # a plan must never take the control loop with it
+            self._event(f"formation plan error: {exc!r}")
+
+    def climb_then(self, altitudes: list[float], behavior: Behavior) -> None:
+        """Go to these heights first and start `behavior` once every drone is there, without holding the caller up.
+
+        For circling a building: the circle's first leg may pass over the roof, so the climb comes first.
+        A new command given while climbing cancels the start of `behavior`.
+        """
+        with self._lock:
+            self.set_altitudes(altitudes)      # a user-level command: bumps the plan counter
+            serial = self._plan_serial
+        threading.Thread(target=self._climb_steps, args=(serial, behavior), name="fleet-climb", daemon=True).start()
+
+    def _climb_steps(self, serial: int, behavior: Behavior) -> None:
+        try:
+            if not self._wait_plan(serial, self._at_layers, 90.0):
+                return
+            with self._lock:
+                if self._plan_serial != serial:
+                    return
+                self._apply_behavior(behavior)
+        except Exception as exc:
+            self._event(f"climb plan error: {exc!r}")
+
+    def _at_layers(self) -> bool:
+        return all(abs(self.position(i)[2] - self.altitudes[i]) < 0.7 for i in range(self.count))
+
+    def _wait_plan(self, serial: int, done, timeout: float) -> bool:  # type: ignore[no-untyped-def]
+        """Wait for `done()`. False if a newer command arrived or time ran out."""
+        deadline = time.monotonic() + timeout
+        time.sleep(2.0 / self.rate_hz)
+        while time.monotonic() < deadline:
+            if self._plan_serial != serial:
+                return False
+            if done():
+                return True
+            time.sleep(0.1)
+        return False
 
     def go_to(self, north: float, east: float) -> str:
         """Send the group to a point in the shared frame. Returns a short description of what moves.
@@ -372,6 +502,7 @@ class Fleet:
 
     def set_altitudes(self, altitudes: list[float]) -> None:
         with self._lock:
+            self._plan_serial += 1   # a height command from the user ends any formation plan under way
             self.altitudes = list(altitudes)
 
     def flying(self) -> bool:
