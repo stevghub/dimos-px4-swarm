@@ -77,7 +77,7 @@ It also does not use DimOS's namespace mechanism (one copy of a robot blueprint 
 |---|---|
 | PX4-Autopilot, built for simulation | `git clone https://github.com/PX4/PX4-Autopilot.git --recursive ~/PX4-Autopilot`, then `bash ~/PX4-Autopilot/Tools/setup/ubuntu.sh --no-nuttx`, log out and in, then `cd ~/PX4-Autopilot && make px4_sitl` |
 | DimOS | Developer checkout in `~/dimos` with extras `base,drone` |
-| QGroundControl | `./scripts/qgc.sh` downloads it |
+| QGroundControl | `./scripts/qgc.sh` uses an AppImage you already downloaded, or downloads one on Ubuntu 24.04+. On Ubuntu 22.04 download version 5.0.8 yourself first; newer builds do not run there |
 | An LLM key (optional) | `ANTHROPIC_API_KEY` (and `./scripts/install.sh --claude`) or `OPENAI_API_KEY` |
 | A Google Maps key (optional) | `GOOGLE_MAPS_API_KEY` with **Places API (New)** enabled. Without it, place lookups use OpenStreetMap |
 
