@@ -68,8 +68,20 @@ def test_both_blueprints_build():
     assert len(blueprint.swarm_modules) == 7
 
 
-def test_only_the_fleet_module_publishes_and_it_publishes_two_streams():
-    assert stream_types(SwarmFleetModule) == {"swarm_state": (Out, SwarmState), "gps_location": (Out, LatLon)}
+def test_only_the_fleet_module_publishes():
+    from dimos.msgs.geometry_msgs.PoseArray import PoseArray
+    from dimos.msgs.std_msgs.String import String
+
+    assert stream_types(SwarmFleetModule) == {
+        "swarm_state": (Out, SwarmState),
+        "gps_location": (Out, LatLon),
+        # The four streams for viewing use DimOS's own message types, so the Rerun
+        # bridge and `dimos topic echo` can read them.
+        "drone_poses": (Out, PoseArray),
+        "drone_targets": (Out, PoseArray),
+        "drone_gps": (Out, PoseArray),
+        "swarm_events": (Out, String),
+    }
     for module in BEHAVIOUR_MODULES:
         assert all(kind is In for kind, _ in stream_types(module).values()), module.__name__
 

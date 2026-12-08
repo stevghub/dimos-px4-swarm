@@ -12,7 +12,7 @@ a live map service or a real aircraft; see "Not tested" at the end.
 | Test | What it proves | Result |
 |---|---|---|
 | Unit tests, core (`pytest`, no DimOS) | Geometry, shapes, behaviours, speed and acceleration limits, separation check, GPS conversion, place lookup | 134 passed on Python 3.10, 3.11, 3.12, 3.13 |
-| Unit tests, DimOS layer (`pytest` inside DimOS) | Stream names and types match, every behaviour module satisfies `SwarmFleetSpec`, all 19 skills have a description and typed arguments | 168 passed (the 134 above plus 34) |
+| Unit tests, DimOS layer (`pytest` inside DimOS) | Stream names and types match, every behaviour module satisfies `SwarmFleetSpec`, all 19 skills have a description and typed arguments; the Rerun drawing code | 178 passed (the 134 above, 34 on the DimOS layer, 10 on the Rerun view) |
 | Flight tour, three drones (`scripts/swarm_demo.py`) | Every behaviour on real PX4 | 19 of 19 checks |
 | Flight tour, five drones (`--count 5`) | The same, and a full X | 19 of 19 checks |
 | Separation stop (`tests/flight/safety_stop.py`) | Two drones on one layer sent through each other are stopped; on separate layers the same swap completes | Passed |
@@ -20,6 +20,7 @@ a live map service or a real aircraft; see "Not tested" at the end.
 | DimOS skills (`dimos mcp call`) | Seven modules plus `McpServer` deploy; 19 skills listed; 12 called against flying drones in the final run | Passed |
 | DimOS agent with a scripted model | Message in, skill call out, drones move: takeoff, go to a named place, circle a named place, GPS report, come home | Passed |
 | One ground-station port (`scripts/check_links.py --gcs`) | Heartbeats from systems 1, 2 and 3 all arrive on UDP 14550 | Passed |
+| Rerun view (`dimos --viewer rerun`, bridge saving its stream) | The four viewing streams are drawn by DimOS's Rerun bridge | Passed: see "Rerun view" below |
 | Clean install from the archive | `pip install` of the unpacked archive in a fresh environment, then the unit tests | Passed |
 
 ## Flight tour, measured
@@ -82,6 +83,33 @@ Agent path: with `DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json
 "pad b", circled "the test tower" for half a lap at 22 m, reported GPS, came home and landed. The
 model's answers are scripted, so this proves the wiring from message to motor, not an LLM's choice
 of skill.
+
+## Rerun view
+
+Added after the flight tests above; those were not re-flown, because this change only adds four
+published streams and drawing code and does not touch the control loop. The unit tests were re-run.
+
+Three flights were made with DimOS's `RerunBridgeModule` running and saving its stream
+(`rerun_save`), twice through `dimos mcp call` and once through the scripted agent. Reading the saved
+recordings back:
+
+- `world/swarm/drones`, `heading`, `height` and `targets`, `map/drones` and the three
+  `plots/altitude/drone_N` series each received one entry per published frame (963 in a 3 minute
+  flight, which is 5 Hz).
+- Positions are x east, y north: the first frame has the drones at x = 0, 3 and 6 m, as the
+  simulator starts them; map coordinates match the drones' GPS.
+- `world/swarm_events` carried each behaviour change ("now: hold", "now: formation 'vee' ...",
+  "now: orbit ...", "now: landing").
+- Everything is in one recording (application `dimos`), so the bridge's layout applies to it.
+- `dimos topic echo drone_poses` prints `PoseArray(frame_id=world, num_poses=3)`.
+
+The recording was then opened in the Rerun 0.32 viewer on a virtual display with software
+rendering, which is where `docs/rerun_swarm.png` comes from: three coloured trails on three
+altitude layers, labels, the altitude chart and the event log all draw as intended.
+
+Not verified: the live window on a real desktop (DimOS starts `dimos-viewer`, which is not
+installed here), the map's background tiles (the tile server is blocked here; the dots and trails
+draw without them), and how it performs with a GPU.
 
 ## Bugs found by this testing, and fixed
 

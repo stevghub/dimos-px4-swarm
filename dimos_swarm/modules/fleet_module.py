@@ -7,6 +7,9 @@ the drones through it, in the three ways DimOS modules can talk:
   Out streams   `swarm_state` (a snapshot of the whole swarm, five times a second)
                 and `gps_location` (the GPS position of the middle of the group,
                 once a second). Any module with a matching `In` receives them.
+                Four more exist to be looked at: `drone_poses`, `drone_targets`,
+                `drone_gps` and `swarm_events` use DimOS's own message types, so
+                DimOS's viewer (Rerun) draws them and `dimos topic echo` prints them.
   RPCs          the `fleet_*` methods, which the behaviour modules call through
                 `SwarmFleetSpec` to start a formation, an orbit and so on.
   Skills        the whole-fleet actions the agent calls directly: connect, take
@@ -18,6 +21,7 @@ may send setpoints to an aircraft. The control loop is that one place.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any
@@ -27,6 +31,10 @@ from dimos.core.core import rpc
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.stream import Out
 from dimos.mapping.models import LatLon
+from dimos.msgs.geometry_msgs.Pose import Pose
+from dimos.msgs.geometry_msgs.PoseArray import PoseArray
+from dimos.msgs.std_msgs.Header import Header
+from dimos.msgs.std_msgs.String import String
 from dimos.utils.logging_config import setup_logger
 
 from .. import altitude_layers, geo
@@ -61,6 +69,11 @@ class SwarmFleetModule(Module):
     # Outputs
     swarm_state: Out[SwarmState]   # the whole swarm, five times a second
     gps_location: Out[LatLon]      # GPS of the middle of the group, once a second
+    # For viewing. Standard DimOS message types, so the Rerun bridge can draw them.
+    drone_poses: Out[PoseArray]    # where each drone is: frame "world", x east, y north, z up, metres
+    drone_targets: Out[PoseArray]  # where each drone is told to be, same frame
+    drone_gps: Out[PoseArray]      # frame "wgs84": x longitude, y latitude (degrees), z metres above sea level
+    swarm_events: Out[String]      # behaviour changes and safety stops, as text
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -69,6 +82,8 @@ class SwarmFleetModule(Module):
         self._connect_thread: threading.Thread | None = None
         self._home_thread: threading.Thread | None = None
         self._publishing = False
+        self._last_activity = ""
+        self._last_event = ""
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -111,10 +126,48 @@ class SwarmFleetModule(Module):
                 self.swarm_state.publish(state)
                 if tick % int(_STATE_HZ) == 0 and state.center is not None:
                     self.gps_location.publish(LatLon(lat=state.center[0], lon=state.center[1]))
+                self._publish_view()
             except Exception as exc:  # a publishing hiccup must never disturb the flying
                 logger.debug(f"Swarm: could not publish state: {exc!r}")
             tick += 1
             time.sleep(1.0 / _STATE_HZ)
+
+    def _publish_view(self) -> None:
+        """Publish the four streams that exist to be looked at (see dimos_swarm/rerun_view.py)."""
+        fleet = self.fleet
+        if fleet is None or fleet.origin is None:
+            return
+        actual, wanted, gps = [], [], []
+        for i, link in enumerate(fleet.links):
+            s = link.state
+            north, east, alt = fleet.position(i)
+            # A compass heading runs clockwise from north; the viewer's angle runs
+            # anticlockwise from east. Same direction, different convention.
+            yaw = math.radians(90.0 - s.heading)
+            turn = (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+            actual.append(Pose(east, north, alt, *turn))
+            ref = fleet.refs[i]
+            if ref.streaming:
+                wanted.append(Pose(ref.east, ref.north, ref.alt, *turn))
+            else:
+                wanted.append(Pose(east, north, alt, *turn))   # on the ground: nothing is being asked of it
+            if s.lat is not None and s.lon is not None:
+                gps.append(Pose(s.lon, s.lat, s.amsl_alt or 0.0, *turn))
+        self.drone_poses.publish(PoseArray(Header("world"), actual))
+        self.drone_targets.publish(PoseArray(Header("world"), wanted))
+        if len(gps) == len(actual):
+            self.drone_gps.publish(PoseArray(Header("wgs84"), gps))
+        # Events: say it once when the kind of behaviour changes, and pass on every safety event.
+        kind = fleet.behavior.name if fleet.behavior is not None else fleet.activity()
+        if kind != self._last_activity:
+            self._last_activity = kind
+            self.swarm_events.publish(String(f"now: {fleet.activity()}"))
+        events = list(fleet.events)   # the fleet keeps only its latest 20, so go by content, not by count
+        fresh = events[events.index(self._last_event) + 1:] if self._last_event in events else events
+        for event in fresh:
+            self.swarm_events.publish(String(event))
+        if events:
+            self._last_event = events[-1]
 
     def _snapshot(self) -> SwarmState:
         fleet = self.fleet

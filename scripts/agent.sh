@@ -9,6 +9,11 @@
 #   ./scripts/agent.sh call NAME [key=value ...]    call one skill by hand
 #   ./scripts/agent.sh stop        stop DimOS
 #
+# The Rerun viewer opens by itself when DimOS has it installed (the `base` or
+# `visualization` extra). Change that with DIMOS_SWARM_VIEWER:
+#   DIMOS_SWARM_VIEWER=none ./scripts/agent.sh    no viewer
+#   DIMOS_SWARM_VIEWER=web  ./scripts/agent.sh    viewer in the web browser instead of a window
+#
 # The agent needs an LLM key in the environment: ANTHROPIC_API_KEY (also run
 # scripts/install.sh --claude once) or OPENAI_API_KEY. To avoid typing it each
 # time, put the export line in ~/.config/dimos-px4-swarm/api.env and make that
@@ -24,6 +29,17 @@ else
 fi
 DIMOS="$VENV/bin/dimos"
 [ -x "$DIMOS" ] || { echo "No 'dimos' command in $VENV. Set DIMOS_VENV." >&2; exit 1; }
+
+# Which viewer: nothing set = let DimOS decide (Rerun if it is installed, otherwise none).
+global_flags=()
+module_flags=()
+case "${DIMOS_SWARM_VIEWER:-}" in
+  "")     ;;
+  none)   global_flags=(--viewer none) ;;
+  rerun)  global_flags=(--viewer rerun) ;;
+  web)    global_flags=(--viewer rerun); module_flags=(--rerunbridgemodule.rerun-open web) ;;
+  *)      echo "DIMOS_SWARM_VIEWER must be none, rerun or web." >&2; exit 1 ;;
+esac
 
 KEY_FILE="$HOME/.config/dimos-px4-swarm/api.env"
 # shellcheck disable=SC1090
@@ -46,7 +62,7 @@ case "${1:-agent}" in
     ;;
   --no-llm)
     echo "[swarm] starting DimOS with the swarm skills (no LLM) ..."
-    exec "$DIMOS" --viewer none run dimos-px4-swarm.swarm-skills
+    exec "$DIMOS" "${global_flags[@]}" run dimos-px4-swarm.swarm-skills "${module_flags[@]}"
     ;;
   agent)
     if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${OPENAI_API_KEY:-}" ] && [ -z "${DIMOS_SWARM_AGENT_MODEL:-}" ]; then
@@ -55,10 +71,10 @@ case "${1:-agent}" in
       exit 1
     fi
     echo "[swarm] starting DimOS with the swarm agent ..."
-    exec "$DIMOS" --viewer none run dimos-px4-swarm.swarm-agentic
+    exec "$DIMOS" "${global_flags[@]}" run dimos-px4-swarm.swarm-agentic "${module_flags[@]}"
     ;;
   *)
-    sed -n '2,15p' "$0"
+    sed -n '2,20p' "$0"
     exit 1
     ;;
 esac

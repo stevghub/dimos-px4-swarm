@@ -27,13 +27,15 @@ Human CLI ──► Agent (LLM) ──► McpServer ──► 19 swarm_* skills
 
 | DimOS module | What it does | Streams | Skills |
 |---|---|---|---|
-| `SwarmFleetModule` | Owns the drones: MAVLink links and the 20 Hz control loop | Out `swarm_state`, Out `gps_location` | `swarm_connect`, `swarm_status`, `swarm_takeoff`, `swarm_move`, `swarm_hold`, `swarm_return_home`, `swarm_land` |
+| `SwarmFleetModule` | Owns the drones: MAVLink links and the 20 Hz control loop | Out `swarm_state`, `gps_location`; for viewing: Out `drone_poses`, `drone_targets`, `drone_gps`, `swarm_events` | `swarm_connect`, `swarm_status`, `swarm_takeoff`, `swarm_move`, `swarm_hold`, `swarm_return_home`, `swarm_land` |
 | `FormationModule` | Rigid shapes: `line`, `column`, `vee`, `echelon`, `ring`, `x`; turning | In `swarm_state` | `swarm_formation`, `swarm_turn` |
 | `FollowLeaderModule` | One drone leads, the others trail its real position | In `swarm_state` | `swarm_follow_leader` |
 | `AltitudeLayersModule` | A different height for every drone, in any behaviour | In `swarm_state` | `swarm_set_altitudes`, `swarm_set_drone_altitude` |
 | `OrbitModule` | Circles a point or a GPS coordinate, drones evenly spaced, noses pointed in | In `swarm_state` | `swarm_orbit`, `swarm_orbit_gps` |
 | `GpsNavigationModule` | GPS report (coordinates, fix, satellites); fly to a coordinate | In `swarm_state` | `swarm_gps`, `swarm_goto_gps` |
 | `PlacesModule` | Map knowledge: fly to, or circle, an address or a named place | In `swarm_state`, In `gps_location` | `swarm_find_place`, `swarm_goto_place`, `swarm_orbit_place` |
+
+Both blueprints also include DimOS's own viewer modules (`RerunBridgeModule`, `RerunWebSocketServer`) through `vis_module`, so the simulation is drawn in Rerun; see "Watching it in Rerun".
 
 Only `SwarmFleetModule` talks to the drones. The others send it commands by RPC (through `SwarmFleetSpec`) and read the swarm's state from its `swarm_state` stream. It works for 1 to 10 drones; three is the default.
 
@@ -50,6 +52,7 @@ Tested on 8 December 2026 against **real PX4** (main, commit `6bd500ab`) running
 | Separation safety stop | **Verified** in flight: `tests/flight/safety_stop.py` |
 | A drone lost in mid-flight | **Verified** in flight: `tests/flight/lost_link.py` |
 | DimOS: 8 modules deploy, 19 skills served and called through `dimos mcp call` | **Verified** |
+| Rerun view: drones, targets, trails, map dots, altitude chart and events reach the viewer through DimOS's bridge | **Verified** by flying with the bridge running and reading the saved recording back; the picture in this README is that recording opened in the Rerun viewer. Not yet seen live on a desktop, and the map tiles could not be downloaded where it was built |
 | DimOS agent → skill → drones | **Verified with DimOS's mock model** (recorded answers). This proves the wiring, not an LLM's judgement |
 | Place lookup from the place book and from typed coordinates | **Verified** end to end through DimOS |
 | All drones arrive on one ground-station port (UDP 14550) | **Verified** (`scripts/check_links.py --gcs`) |
@@ -126,12 +129,14 @@ Then pick how to drive it.
 ./scripts/agent.sh call swarm_return_home
 ```
 
-**C. The agent.** Needs `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment:
+**C. The agent.** Needs `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment (for Claude, run `./scripts/install.sh --claude` once):
 
 ```bash
-./scripts/agent.sh              # terminal 3
-./scripts/agent.sh cli          # terminal 4
+./scripts/agent.sh              # terminal 3: DimOS, the agent, and the Rerun viewer window
+./scripts/agent.sh cli          # terminal 4: the Human CLI, where you type
 ```
+
+With QGroundControl from step 2 that is the whole demo: you type in the Human CLI, the aircraft move in QGroundControl, and Rerun draws the swarm.
 
 Then talk to it:
 
@@ -145,6 +150,26 @@ go to the corner of 5th and Mission
 circle 454 Natoma Street twice
 come home
 ```
+
+## Watching it in Rerun
+
+![The swarm in Rerun: three drones circling a point on three altitude layers](docs/rerun_swarm.png)
+
+DimOS's viewer opens by itself when you start either blueprint, if DimOS has Rerun installed (the `base` and `visualization` extras do). It shows:
+
+- **3D view**: every drone as a coloured, labelled dot with a nose arrow, a thin line down to the ground so the altitude layers are visible, and a trail. A small dot marks where each drone is being told to be; a drone sitting on its small dot has arrived. x is east, y is north, z is up, in metres from where drone 1 took off.
+- **Map**: the drones and their trails on OpenStreetMap, from their GPS coordinates. The viewer downloads the map tiles, so it needs internet.
+- **Altitude chart**: one line per drone.
+- **Events**: behaviour changes and safety stops.
+
+How it is wired: the fleet module publishes four streams of standard DimOS message types (`drone_poses`, `drone_targets` and `drone_gps` are `PoseArray`; `swarm_events` is `String`). DimOS's `RerunBridgeModule` listens to every stream, and `dimos_swarm/rerun_view.py` tells it how to draw these four. Because they are standard types, `dimos topic echo drone_poses` works too.
+
+```bash
+DIMOS_SWARM_VIEWER=web  ./scripts/agent.sh    # viewer in the browser instead of a window
+DIMOS_SWARM_VIEWER=none ./scripts/agent.sh    # no viewer
+```
+
+The viewer shows what PX4 reports, not a rendered world: there are no buildings, terrain or aircraft models in it. For that you need Gazebo (`scripts/sim_gazebo.sh`).
 
 ## GPS
 
@@ -231,14 +256,14 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 ## Tests
 
 ```bash
-~/dimos/.venv/bin/python -m pytest          # 168 tests: 134 core + 34 on the DimOS layer
+~/dimos/.venv/bin/python -m pytest          # 178 tests: 134 core + 34 on the DimOS layer + 10 on the Rerun view
 python scripts/swarm_demo.py                # flight test, simulator running
 python scripts/swarm_demo.py --count 5      # the same with five drones (start the simulator with COUNT=5)
 python tests/flight/safety_stop.py          # separation stop, simulator running
 python tests/flight/lost_link.py            # kills one autopilot in flight; restart the simulator afterwards
 ```
 
-In a Python without DimOS, `pytest` runs the 134 core tests and skips the rest.
+In a Python without DimOS, `pytest` runs the 134 core tests and skips the rest (the Rerun tests need the Rerun SDK).
 
 The agent path without an LLM, including places and GPS:
 

@@ -31,6 +31,8 @@ import os
 from dimos.agents.agent import Agent
 from dimos.agents.mcp.mcp_server import McpServer
 from dimos.core.coordination.blueprints import autoconnect
+from dimos.core.global_config import global_config
+from dimos.visualization.vis_module import vis_module
 
 from .modules import (
     AltitudeLayersModule,
@@ -41,6 +43,7 @@ from .modules import (
     PlacesModule,
     SwarmFleetModule,
 )
+from .rerun_view import swarm_rerun_config
 
 _COUNT = int(os.environ.get("DIMOS_SWARM_COUNT", "3"))
 _BASE_PORT = int(os.environ.get("DIMOS_SWARM_BASE_PORT", "14540"))
@@ -108,8 +111,12 @@ swarm_modules = (
     PlacesModule.blueprint(places_file=os.environ.get("DIMOS_SWARM_PLACES_FILE", "")),
 )
 
-# No LLM: the modules and the skill server.
-swarm_skills = autoconnect(*swarm_modules, McpServer.blueprint())
+# DimOS's viewer. `vis_module` returns the Rerun bridge when the viewer is "rerun" (the
+# default when Rerun is installed) and nothing at all for `dimos --viewer none`.
+swarm_viewer = vis_module(global_config.viewer, rerun_config=swarm_rerun_config)
+
+# No LLM: the modules, the skill server and the viewer.
+swarm_skills = autoconnect(*swarm_modules, McpServer.blueprint(), swarm_viewer)
 
 _agent_settings: dict[str, object] = {"system_prompt": SWARM_SYSTEM_PROMPT}
 _model = _agent_model()
@@ -119,4 +126,4 @@ if os.environ.get("DIMOS_SWARM_MODEL_FIXTURE"):
     _agent_settings["model_fixture"] = os.environ["DIMOS_SWARM_MODEL_FIXTURE"]
 
 # The full thing: the modules, the skill server and an agent you can talk to.
-swarm_agentic = autoconnect(*swarm_modules, McpServer.blueprint(), Agent.blueprint(**_agent_settings))
+swarm_agentic = autoconnect(*swarm_modules, McpServer.blueprint(), Agent.blueprint(**_agent_settings), swarm_viewer)
