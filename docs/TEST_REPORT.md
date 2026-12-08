@@ -15,8 +15,8 @@ a live map service or a real aircraft; see "Not tested" at the end.
 | Unit tests, DimOS layer (`pytest` inside DimOS) | Stream names and types match, every behaviour module satisfies `SwarmFleetSpec`, all 23 skills have a description and typed arguments; the Rerun drawing code, camera footprint, building and Street View parsing (mocked replies) | 249 passed, inside DimOS's environment |
 | Flight tour, three drones (`scripts/swarm_demo.py`) | Every behaviour on real PX4, now including path-following, the corner, and the vee layout | 21 of 21 checks |
 | Flight tour, five drones (`--count 5`) | The same, and a full X | 21 of 21 checks |
-| Heights while orbiting, stacked and level formations (`tests/flight/level_orbit.py`) | An orbit with no end keeps turning while all drones come to one height and back; a level formation is built at separate heights and levelled only on arrival; a new shape from level separates first | 15 of 15 checks. Orbit turned 0.43 laps in 16 s during the height change; worst radius error 0.80 m; level at 18.0, 18.0, 18.3 m; no safety stop; closest two drones 3.1 m |
-| Skill timing through DimOS (`dimos mcp call`, no LLM) | How long each skill holds the agent up | 0.9 to 4.1 s per call, except `swarm_takeoff` at 18.7 s (it waits for the climb). `swarm_formation` without `heights` refused with the question; `swarm_set_altitudes step=0` refused while the drones were still joining the circle and accepted once they were on it; 0 tracebacks |
+| Heights while orbiting, vertical and horizontal formations (`tests/flight/level_orbit.py`) | An orbit with no end keeps turning while all drones come to one height and back; a horizontal formation is built at separate heights and levelled only on arrival; a new shape from level separates first | 15 of 15 checks. Orbit turned 0.43 laps in 16 s during the height change; worst radius error 0.80 m; level at 18.0, 18.0, 18.3 m; no safety stop; closest two drones 3.1 m |
+| Skill timing through DimOS (`dimos mcp call`, no LLM) | How long each skill holds the agent up | 0.9 to 4.1 s per call, except `swarm_takeoff` at 18.7 s (it waits for the climb). `swarm_formation` without `plane` refused with the question; `swarm_set_altitudes step=0` refused while the drones were still joining the circle and accepted once they were on it; 0 tracebacks |
 | Separation stop (`tests/flight/safety_stop.py`) | Two drones on one layer sent through each other are stopped; on separate layers the same swap completes | Passed |
 | Lost drone (`tests/flight/lost_link.py`) | One autopilot killed in flight: the rest freeze, landing reports the lost one | Passed |
 | DimOS skills (`dimos mcp call`) | Seven modules plus `McpServer` deploy; 19 skills listed at the time; 12 called against flying drones in the final run | Passed |
@@ -70,8 +70,8 @@ now tells old from new.
 Measured on the simulator: everything in the two rows above, plus the full three- and five-drone tours rerun
 with these changes (21 of 21 each).
 
-Not measured: whether a real model asks "stacked or level?" when it should, and keeps quiet when you have said
-which. The code enforces the question (a formation without `heights` is refused, with the question in the
+Not measured: whether a real model asks "horizontal or vertical?" when it should, and keeps quiet when you have said
+which. The code enforces the question (a formation without `plane` is refused, with the question in the
 refusal), but whether the model relays it well is untested. The agent also still handles one message at a time
 (DimOS design), so a message typed while it is thinking waits for the reply to the previous one; what changed is that
 no skill now holds it up for more than a few seconds, apart from takeoff.
@@ -164,7 +164,7 @@ draw without them), and how it performs with a GPU.
 | A real LLM choosing skills | No API key | A scripted model through the real DimOS agent |
 | Live Google Maps, OpenStreetMap, Nominatim building outline and height, Street View | Hosts blocked; no API key here | Parsers tested against replies written to the documented formats (`tests/test_buildings.py`). Many OSM buildings carry no height; the code then asks you for one rather than guessing |
 | Gazebo camera (`CAMERA=down`, model `x500_mono_cam_down`) and the camera footprint on real ground | Gazebo cannot run here; SIH has no camera | The footprint is drawn from altitude, attitude and the lens angle, checked on a synthetic recording. It assumes flat ground at 0 m. The camera image is not yet streamed into DimOS or Rerun |
-| Several commands in a row with no confirmation, and the stacked/level question | Needs a real LLM | The prompt carries the rules, and `swarm_formation` refuses until `heights` is given. Only a real model run will show whether it obeys the chaining rule or relays the question well. Flight test 001 showed it waiting 60 s in `swarm_wait`, which is why that rule was tightened |
+| Several commands in a row with no confirmation, and the horizontal/vertical question | Needs a real LLM | The prompt carries the rules, and `swarm_formation` refuses until `plane` is given. Only a real model run will show whether it obeys the chaining rule or relays the question well. Flight test 001 showed it waiting 60 s in `swarm_wait`, which is why that rule was tightened |
 | `scripts/add_building.sh`, `scripts/qgc.sh` | Need Gazebo and a display | `bash -n` and shellcheck only |
 | Wind, GPS error, sensor noise beyond SIH defaults, loss of the ground computer | Not simulated | Nothing |
 | The X500 V2 airframe itself | No hardware | Nothing. Gains, speeds and the stop behaviour above will differ |

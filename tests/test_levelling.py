@@ -211,30 +211,32 @@ def fleet_module(count=3):
     return module
 
 
-def test_a_formation_without_stacked_or_level_is_turned_back_with_the_question():
+def test_a_formation_without_horizontal_or_vertical_is_turned_back_with_the_question():
     module = fleet_module()
     answer = module.fleet_formation("vee", 6.0, 0.0, "", 0.0)
-    assert answer.startswith("Refused:") and "STACKED" in answer and "LEVEL" in answer
+    assert answer.startswith("Refused:") and "horizontal or vertical" in answer
     assert module.fleet.calls == []
 
 
-def test_stacked_and_level_are_both_accepted():
+def test_vertical_and_horizontal_are_accepted_and_so_are_the_older_words():
     module = fleet_module()
-    assert "stacked" in module.fleet_formation("vee", 6.0, 0.0, "stacked", 0.0)
-    assert "level" in module.fleet_formation("line", 8.0, 90.0, "Level", 0.0)
-    assert module.fleet.calls == [("vee", False, None), ("line", True, None)]
+    assert "vertical" in module.fleet_formation("vee", 6.0, 0.0, "Vertical", 0.0)
+    assert "horizontal" in module.fleet_formation("line", 8.0, 90.0, "horizontal", 0.0)
+    module.fleet_formation("column", 8.0, 0.0, "stacked", 0.0)
+    module.fleet_formation("ring", 8.0, 0.0, "level", 0.0)
+    assert module.fleet.calls == [("vee", False, None), ("line", True, None), ("column", False, None), ("ring", True, None)]
 
 
 def test_a_level_formation_needs_room_between_the_drones():
     module = fleet_module()
-    answer = module.fleet_formation("line", 3.0, 0.0, "level", 0.0)
+    answer = module.fleet_formation("line", 3.0, 0.0, "horizontal", 0.0)
     assert answer.startswith("Refused:") and "4 m" in answer
     assert module.fleet.calls == []
 
 
 def test_a_level_formation_height_must_be_a_usable_one():
     module = fleet_module()
-    assert module.fleet_formation("line", 8.0, 0.0, "level", 500.0).startswith("Refused:")
+    assert module.fleet_formation("line", 8.0, 0.0, "horizontal", 500.0).startswith("Refused:")
 
 
 def test_setting_one_height_during_an_orbit_says_when_it_is_safe():

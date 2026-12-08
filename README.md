@@ -124,7 +124,7 @@ Then pick how to drive it.
 ./scripts/agent.sh --no-llm
 # in another terminal:
 ./scripts/agent.sh call swarm_takeoff
-./scripts/agent.sh call swarm_formation shape=x spacing=6 heights=stacked
+./scripts/agent.sh call swarm_formation shape=x spacing=6 plane=vertical
 ./scripts/agent.sh call swarm_gps
 ./scripts/agent.sh call swarm_find_place place="454 Natoma Street, San Francisco"
 ./scripts/agent.sh call swarm_orbit_place place="the test tower"
@@ -233,26 +233,27 @@ What still takes time is the *model* (a few seconds per message); the agent hand
 messages typed while it is thinking wait their turn. That is how DimOS's agent works, not something this package can
 change.
 
-## Stacked or level
+## Horizontal or vertical
 
 Every formation is one of:
 
-- **stacked**: each drone at its own height (10, 13, 16 m by default). Crossing paths pass over and under each other.
-- **level**: all drones at one height, so the shape is flat from above.
+- **vertical**: each drone at its own height (10, 13, 16 m by default). Seen from the side it is a staircase; crossing
+  paths pass over and under each other.
+- **horizontal**: all drones at one height, so the shape is flat when seen from above.
 
-When you ask for a formation without saying which, the agent asks one question: *"Stacked (each drone at its own
-height) or level (all at one height, flat from above)?"* This is also enforced in code: `swarm_formation` refuses
-until `heights` is `stacked` or `level`.
+When you ask for a formation without saying which, the agent asks: *"Horizontal or vertical?"* This is also enforced
+in code: `swarm_formation` refuses until `plane` is `vertical` or `horizontal` ("stacked" and "level" are accepted as
+older words for the same two).
 
-A level formation is built in steps, because at one height two drones whose straight-line routes cross would collide
-(your flight test 001 showed the safety stop firing on exactly this): drones separate in height if they were level,
-fly to their places at separate heights, and come to one height only when everyone has arrived. Any command you give
-meanwhile cancels the levelling. Rules that follow from it:
+A horizontal formation is built in steps, because at one height two drones whose straight-line routes cross would
+collide (your flight test 001 showed the safety stop firing on exactly this): drones separate in height if they were
+at one height, fly to their places at separate heights, and come to one height only when everyone has arrived. Any
+command you give meanwhile cancels the levelling. Rules that follow from it:
 
-- Level needs at least 4 m between drones (at one height the safety stop fires when two come within about 2 m).
+- Horizontal needs at least 4 m between drones (at one height the safety stop fires when two come within about 2 m).
 - One height is allowed only in a formation that has arrived, in an orbit once everyone is on the circle, or hovering.
   Asking for it while following, or before a formation has arrived, is refused with the reason.
-- From level, any other behaviour (orbit, follow, a different shape) first moves the drones to separate heights.
+- From horizontal, any other behaviour (orbit, follow, a different shape) first moves the drones to separate heights.
 - `swarm_set_altitudes step=0` puts all drones at one height. During an orbit that is allowed and the orbit keeps turning.
 
 ## A fixed camera on every drone, looking down
@@ -317,7 +318,7 @@ Things to know:
 | Skill | What it does |
 |---|---|
 | `swarm_takeoff(altitude, step)` | Arm and climb; drone 1 at `altitude`, each next drone `step` metres higher |
-| `swarm_formation(shape, spacing, heading, heights, altitude)` | Form a shape around where the group is. `heights` is `stacked` or `level` and is required (the agent asks) |
+| `swarm_formation(shape, spacing, heading, plane, altitude)` | Form a shape around where the group is. `plane` is `vertical` or `horizontal` and is required (the agent asks) |
 | `swarm_move(north, east)` | Move the formation, or the leader in follow mode, by metres |
 | `swarm_turn(heading)` | Turn the formation to a compass heading |
 | `swarm_follow_leader(leader, gap, layout)` | One drone leads, the rest fly the path it flew, in `column`, `vee`, `echelon` or `line` |
@@ -358,7 +359,7 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 
 ## Safety
 
-- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. Drones may share a height only in the cases under "Stacked or level" above.
+- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. Drones may share a height only in the cases under "Horizontal or vertical" above.
 - **Separation stop.** If two airborne drones on the same layer get within 2 m, or are closing fast enough to get there within 1.5 s, the whole fleet freezes in place and the next skill answer says `SAFETY STOP`. Give any new command to carry on.
 - **Lost drone.** No position from a drone for 2 s freezes the others where they are. Landing then lands the drones it can reach and reports the one it cannot; that drone is left to PX4's own failsafe.
 - **GPS.** Takeoff is refused without a 3D fix on every drone.

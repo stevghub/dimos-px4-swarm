@@ -48,7 +48,7 @@ logger = setup_logger()
 
 MIN_SPACING_M = 3.0
 MAX_SPACING_M = 50.0
-HEIGHT_MODES = ("stacked", "level")
+PLANES = {"vertical": False, "horizontal": True, "stacked": False, "level": True}   # name -> all at one height?
 LEVEL_MIN_SPACING_M = 4.0   # at one height, drones closer than this risk the proximity safety stop
 SETTLE_WAIT_S = 3.0      # how long a skill waits for the drones before answering; flying carries on afterwards
 _STATE_HZ = 5.0
@@ -248,7 +248,7 @@ class SwarmFleetModule(Module):
         return self._snapshot()
 
     @rpc
-    def fleet_formation(self, shape: str, spacing: float, heading: float, heights: str = "", altitude: float = 0.0) -> str:
+    def fleet_formation(self, shape: str, spacing: float, heading: float, plane: str = "", altitude: float = 0.0) -> str:
         problem = self._not_flying()
         if problem:
             return problem
@@ -257,26 +257,27 @@ class SwarmFleetModule(Module):
             return f"Refused: unknown shape '{shape}'. Choose from: {', '.join(SHAPES)}."
         if not MIN_SPACING_M <= spacing <= MAX_SPACING_M:
             return f"Refused: spacing must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
-        heights = str(heights).strip().lower()
-        if heights not in HEIGHT_MODES:
+        plane = str(plane).strip().lower()
+        if plane not in PLANES:
             return (
-                "Refused: ask the user first. Do they want the formation STACKED (each drone at its own "
-                "height, one above the other) or LEVEL (all drones at one height, flat when seen from above)? "
-                "Then call swarm_formation again with heights='stacked' or heights='level'."
+                "Refused: ask the user first: horizontal or vertical? HORIZONTAL means all drones at one "
+                "height, spread out flat (the shape is seen from above). VERTICAL means each drone at its own "
+                "height (the shape is seen from the side). Then call swarm_formation again with "
+                "plane='horizontal' or plane='vertical'."
             )
         if altitude and not altitude_layers.MIN_ALTITUDE_M <= altitude <= altitude_layers.MAX_ALTITUDE_M:
             return f"Refused: altitude must be {altitude_layers.MIN_ALTITUDE_M:g} to {altitude_layers.MAX_ALTITUDE_M:g} m."
-        level = heights == "level"
+        level = PLANES[plane]
         if level and spacing < LEVEL_MIN_SPACING_M:
             return (
-                f"Refused: a level formation needs at least {LEVEL_MIN_SPACING_M:g} m between drones, because at one "
+                f"Refused: a horizontal formation needs at least {LEVEL_MIN_SPACING_M:g} m between drones, because at one "
                 "height the proximity safety stop fires when two drones come within about 2 m."
             )
         mode = self.fleet.form(Formation(shape, float(spacing), float(heading)), level, float(altitude) or None)
         if not level:
-            return f"Forming '{shape}', stacked, with {spacing:g} m spacing, facing {heading % 360:.0f}."
+            return f"Forming '{shape}', vertical (each drone at its own height), with {spacing:g} m spacing, facing {heading % 360:.0f}."
         return (
-            f"Forming '{shape}', level, with {spacing:g} m spacing, facing {heading % 360:.0f}. The drones fly to their "
+            f"Forming '{shape}', horizontal (all at one height), with {spacing:g} m spacing, facing {heading % 360:.0f}. The drones fly to their "
             "places at separate heights first and come to one height once everyone has arrived, so this takes "
             "a little longer. Other commands can be given meanwhile and cancel the levelling."
         )
