@@ -5,6 +5,8 @@
 #   COUNT=5 ./scripts/sim_gazebo.sh       a different number of drones (1-10)
 #   SPACING=5 ./scripts/sim_gazebo.sh     metres between start points
 #   HEADLESS=1 ./scripts/sim_gazebo.sh    no 3D window (lighter)
+#   CAMERA=down ./scripts/sim_gazebo.sh   a fixed camera on every drone, looking straight down
+#                                         (PX4's x500_mono_cam_down: 1280x960, 30 Hz, 100 degrees wide)
 # Ctrl+C stops every instance and Gazebo.
 #
 # Drone numbering used everywhere in this repo:
@@ -16,10 +18,16 @@
 set -euo pipefail
 
 PX4_DIR="${PX4_DIR:-$HOME/PX4-Autopilot}"
-MODEL="${MODEL:-gz_x500}"
 COUNT="${COUNT:-3}"
 SPACING="${SPACING:-3}"
-AUTOSTART="${AUTOSTART:-4001}"          # 4001 = PX4's x500 quadcopter airframe
+# CAMERA picks the airframe: 4001 is PX4's plain x500, 4014 is the x500 with a camera fixed under it,
+# pointing at the ground. SIH (scripts/sim_sih.sh) has no camera at all.
+CAMERA="${CAMERA:-none}"
+case "$CAMERA" in
+  none) MODEL="${MODEL:-gz_x500}";                 AUTOSTART="${AUTOSTART:-4001}" ;;
+  down) MODEL="${MODEL:-gz_x500_mono_cam_down}";   AUTOSTART="${AUTOSTART:-4014}" ;;
+  *) echo "CAMERA must be none or down." >&2; exit 1 ;;
+esac
 LOG_DIR="${LOG_DIR:-$HOME/.px4-swarm-logs}"
 READY_TIMEOUT="${READY_TIMEOUT:-180}"   # seconds to wait for each instance to boot
 PX4_REL_BIN="./build/px4_sitl_default/bin/px4"

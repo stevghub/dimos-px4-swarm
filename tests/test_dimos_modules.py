@@ -34,14 +34,14 @@ ALL_MODULES = [SwarmFleetModule, *BEHAVIOUR_MODULES]
 
 EXPECTED_SKILLS = {
     SwarmFleetModule: {
-        "swarm_connect", "swarm_status", "swarm_takeoff", "swarm_move", "swarm_hold", "swarm_return_home", "swarm_land",
+        "swarm_connect", "swarm_status", "swarm_wait", "swarm_takeoff", "swarm_move", "swarm_hold", "swarm_return_home", "swarm_land",
     },
     FormationModule: {"swarm_formation", "swarm_turn"},
-    FollowLeaderModule: {"swarm_follow_leader"},
+    FollowLeaderModule: {"swarm_follow_leader", "swarm_follow_layout", "swarm_follow_slot"},
     AltitudeLayersModule: {"swarm_set_altitudes", "swarm_set_drone_altitude"},
     OrbitModule: {"swarm_orbit", "swarm_orbit_gps"},
     GpsNavigationModule: {"swarm_gps", "swarm_goto_gps"},
-    PlacesModule: {"swarm_find_place", "swarm_goto_place", "swarm_orbit_place"},
+    PlacesModule: {"swarm_find_place", "swarm_goto_place", "swarm_orbit_place", "swarm_street_view"},
 }
 
 
@@ -83,7 +83,10 @@ def test_only_the_fleet_module_publishes():
         "swarm_events": (Out, String),
     }
     for module in BEHAVIOUR_MODULES:
-        assert all(kind is In for kind, _ in stream_types(module).values()), module.__name__
+        ins = {name: kind for name, (kind, _) in stream_types(module).items() if kind is In}
+        outs = {name for name, (kind, _) in stream_types(module).items() if kind is Out}
+        assert outs == ({"street_view"} if module is PlacesModule else set()), module.__name__
+        assert ins, module.__name__
 
 
 @pytest.mark.parametrize("module", BEHAVIOUR_MODULES)
@@ -99,7 +102,9 @@ def test_in_streams_match_the_out_streams_by_name_and_type():
     """autoconnect joins streams on (name, type); a mismatch here would leave a module deaf."""
     published = {(name, kind) for name, (_, kind) in stream_types(SwarmFleetModule).items()}
     for module in BEHAVIOUR_MODULES:
-        for name, (_, kind) in stream_types(module).items():
+        for name, (direction, kind) in stream_types(module).items():
+            if direction is Out:
+                continue   # an output has nothing to connect to; the viewer listens for it
             assert (name, kind) in published, f"{module.__name__}.{name} has nothing to connect to"
 
 
@@ -119,7 +124,7 @@ def test_each_module_offers_exactly_its_skills(module):
 
 def test_skill_names_are_unique_across_modules():
     names = [name for module in ALL_MODULES for name in skills_of(module)]
-    assert len(names) == len(set(names)) == 19
+    assert len(names) == len(set(names)) == 23
 
 
 @pytest.mark.parametrize("module", ALL_MODULES)
@@ -144,5 +149,13 @@ def test_refusals_are_recognised():
 def test_the_agents_instructions_mention_every_skill_family():
     prompt = blueprint.SWARM_SYSTEM_PROMPT
     for word in ("swarm_formation", "swarm_follow_leader", "swarm_orbit", "swarm_set_altitudes",
-                 "swarm_goto_gps", "swarm_goto_place", "swarm_orbit_place", "SAFETY STOP"):
+                 "swarm_goto_gps", "swarm_goto_place", "swarm_orbit_place", "swarm_street_view", "HEIGHT UNKNOWN", "SAFETY STOP",
+                 "swarm_follow_layout", "swarm_follow_slot", "swarm_wait"):
         assert word in prompt
+
+
+def test_the_agent_is_told_to_run_a_multi_step_request_without_asking_between_steps():
+    prompt = blueprint.SWARM_SYSTEM_PROMPT
+    assert "without" in prompt and "confirmation between steps" in prompt
+    for blocker in ("SAFETY STOP", "battery is under", "refused", "outside the allowed range"):
+        assert blocker in prompt

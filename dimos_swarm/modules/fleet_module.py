@@ -39,6 +39,7 @@ from dimos.utils.logging_config import setup_logger
 
 from .. import altitude_layers, geo
 from ..behaviors import SHAPES, FollowLeader, Formation, GoHome, Hold, Orbit
+from ..behaviors.follow_leader import LAYOUTS
 from ..behaviors.orbit import MIN_RADIUS_M
 from ..fleet import Fleet, default_connections
 from ..messages import DroneSnapshot, SwarmState
@@ -305,7 +306,7 @@ class SwarmFleetModule(Module):
         return f"Sending {what} {dist:.0f} m at {cruise:g} m/s, about {dist / cruise:.0f} s."
 
     @rpc
-    def fleet_follow(self, leader: int, gap: float) -> str:
+    def fleet_follow(self, leader: int, gap: float, layout: str) -> str:
         problem = self._not_flying()
         if problem:
             return problem
@@ -314,8 +315,57 @@ class SwarmFleetModule(Module):
             return f"Refused: leader must be between 1 and {self.fleet.count}."
         if not MIN_SPACING_M <= gap <= MAX_SPACING_M:
             return f"Refused: gap must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
-        self.fleet.set_behavior(FollowLeader(int(leader) - 1, float(gap)))
-        return f"Drone {int(leader)} is leading; the others follow {gap:g} m apart."
+        if layout not in LAYOUTS:
+            return f"Refused: unknown layout '{layout}'. Choose from: {', '.join(LAYOUTS)}."
+        try:
+            behavior = FollowLeader(int(leader) - 1, float(gap), layout=layout)
+            self.fleet.set_behavior(behavior)
+        except ValueError as error:
+            return f"Refused: {error}"
+        return (
+            f"Drone {int(leader)} is leading; the others fly its path in a '{layout}' layout, "
+            f"{gap:g} m between neighbours."
+        )
+
+    @rpc
+    def fleet_follow_layout(self, layout: str, gap: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        behavior = self.fleet.behavior
+        if not isinstance(behavior, FollowLeader):
+            return "Refused: not following a leader. Use swarm_follow_leader first."
+        if layout not in LAYOUTS:
+            return f"Refused: unknown layout '{layout}'. Choose from: {', '.join(LAYOUTS)}."
+        if not MIN_SPACING_M <= gap <= MAX_SPACING_M:
+            return f"Refused: gap must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
+        try:
+            with self.fleet._lock:
+                behavior.set_layout(layout, float(gap))
+        except ValueError as error:
+            return f"Refused: {error}"
+        return f"Followers moving to a '{layout}' layout, {gap:g} m between neighbours."
+
+    @rpc
+    def fleet_follow_slot(self, drone: int, behind: float, right: float) -> str:
+        problem = self._not_flying()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        behavior = self.fleet.behavior
+        if not isinstance(behavior, FollowLeader):
+            return "Refused: not following a leader. Use swarm_follow_leader first."
+        if not -MAX_SPACING_M <= behind <= 2 * MAX_SPACING_M or not -MAX_SPACING_M <= right <= MAX_SPACING_M:
+            return f"Refused: keep the offsets within {MAX_SPACING_M:g} m sideways and {2 * MAX_SPACING_M:g} m back."
+        try:
+            with self.fleet._lock:
+                behavior.set_slot(int(drone) - 1, float(behind), float(right))
+        except ValueError as error:
+            return f"Refused: {error}"
+        side = "right" if right >= 0 else "left"
+        place = f"{abs(behind):g} m {'behind' if behind >= 0 else 'ahead of'} the leader's path"
+        return f"Drone {int(drone)} now flies {place}, {abs(right):g} m to the {side}."
 
     @rpc
     def fleet_set_altitudes(self, altitudes: list[float]) -> str:
@@ -371,6 +421,23 @@ class SwarmFleetModule(Module):
             return problem
         assert self.fleet is not None
         return self.fleet.status_text()
+
+    @skill
+    def swarm_wait(self, seconds: float = 30.0) -> str:
+        """Wait until every drone has arrived (or the time is up), then report where they are.
+        Use this between the steps of a multi-step plan after a long move or orbit, which
+        otherwise answer before the drones get there. It returns as soon as they have arrived.
+
+        Args:
+            seconds: the longest to wait, in seconds (1 to 60)
+        """
+        problem = self._not_ready()
+        if problem:
+            return problem
+        assert self.fleet is not None
+        arrived = self.fleet.wait_until_settled(max(1.0, min(float(seconds), 60.0)))
+        note = "Arrived." if arrived else "Not there yet; call swarm_wait again or swarm_status."
+        return f"{note}\n{self.fleet.status_text()}"
 
     @skill
     def swarm_takeoff(self, altitude: float = 10.0, step: float = 3.0) -> str:

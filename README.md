@@ -5,7 +5,7 @@ Fly three PX4 drones as one group from [DimOS](https://github.com/dimensionalOS/
 ```
 "take off, make an x formation, then circle 454 Natoma Street"
 
-Human CLI ──► Agent (LLM) ──► McpServer ──► 19 swarm_* skills
+Human CLI ──► Agent (LLM) ──► McpServer ──► 23 swarm_* skills
                                                  │
        ┌───────────┬──────────────┬──────────────┼─────────┬────────────────┬──────────┐
   Formation   FollowLeader   AltitudeLayers    Orbit   GpsNavigation     Places        six behaviour modules:
@@ -27,13 +27,13 @@ Human CLI ──► Agent (LLM) ──► McpServer ──► 19 swarm_* skills
 
 | DimOS module | What it does | Streams | Skills |
 |---|---|---|---|
-| `SwarmFleetModule` | Owns the drones: MAVLink links and the 20 Hz control loop | Out `swarm_state`, `gps_location`; for viewing: Out `drone_poses`, `drone_targets`, `drone_gps`, `swarm_events` | `swarm_connect`, `swarm_status`, `swarm_takeoff`, `swarm_move`, `swarm_hold`, `swarm_return_home`, `swarm_land` |
+| `SwarmFleetModule` | Owns the drones: MAVLink links and the 20 Hz control loop | Out `swarm_state`, `gps_location`; for viewing: Out `drone_poses`, `drone_targets`, `drone_gps`, `swarm_events` | `swarm_connect`, `swarm_status`, `swarm_wait`, `swarm_takeoff`, `swarm_move`, `swarm_hold`, `swarm_return_home`, `swarm_land` |
 | `FormationModule` | Rigid shapes: `line`, `column`, `vee`, `echelon`, `ring`, `x`; turning | In `swarm_state` | `swarm_formation`, `swarm_turn` |
-| `FollowLeaderModule` | One drone leads, the others trail its real position | In `swarm_state` | `swarm_follow_leader` |
+| `FollowLeaderModule` | One drone leads, the others fly the path it flew, in a changeable layout | In `swarm_state` | `swarm_follow_leader`, `swarm_follow_layout`, `swarm_follow_slot` |
 | `AltitudeLayersModule` | A different height for every drone, in any behaviour | In `swarm_state` | `swarm_set_altitudes`, `swarm_set_drone_altitude` |
 | `OrbitModule` | Circles a point or a GPS coordinate, drones evenly spaced, noses pointed in | In `swarm_state` | `swarm_orbit`, `swarm_orbit_gps` |
 | `GpsNavigationModule` | GPS report (coordinates, fix, satellites); fly to a coordinate | In `swarm_state` | `swarm_gps`, `swarm_goto_gps` |
-| `PlacesModule` | Map knowledge: fly to, or circle, an address or a named place | In `swarm_state`, In `gps_location` | `swarm_find_place`, `swarm_goto_place`, `swarm_orbit_place` |
+| `PlacesModule` | Map knowledge: fly to, or circle, an address or a named place; building size and height; Street View photo | In `swarm_state`, In `gps_location`; Out `street_view` | `swarm_find_place`, `swarm_goto_place`, `swarm_orbit_place`, `swarm_street_view` |
 
 Both blueprints also include DimOS's own viewer modules (`RerunBridgeModule`, `RerunWebSocketServer`) through `vis_module`, so the simulation is drawn in Rerun; see "Watching it in Rerun".
 
@@ -45,21 +45,23 @@ Tested on 8 December 2026 against **real PX4** (main, commit `6bd500ab`) running
 
 | Piece | State |
 |---|---|
-| Geometry, shapes, behaviours, limits, separation check, GPS, place lookup | **Verified**: 134 unit tests, on Python 3.10 to 3.13 |
+| Geometry, shapes, behaviours, limits, separation check, GPS, place lookup | **Verified**: unit tests (core suite 149 + building and Street View tests), on the Python versions tested earlier; the new tests were run on 3.12 |
 | DimOS layer: streams match, Spec is satisfied, skills are described and typed | **Verified**: 34 more tests, run inside DimOS |
-| Every behaviour flown on three PX4 instances | **Verified**: `scripts/swarm_demo.py`, 19 of 19 checks |
+| Every behaviour flown on three PX4 instances | **Verified**: `scripts/swarm_demo.py`, 21 of 21 checks |
 | Five drones, including a full X | **Verified**: the same tour with `--count 5` |
 | Separation safety stop | **Verified** in flight: `tests/flight/safety_stop.py` |
 | A drone lost in mid-flight | **Verified** in flight: `tests/flight/lost_link.py` |
-| DimOS: 8 modules deploy, 19 skills served and called through `dimos mcp call` | **Verified** |
-| Rerun view: drones, targets, trails, map dots, altitude chart and events reach the viewer through DimOS's bridge | **Verified** by flying with the bridge running and reading the saved recording back; the picture in this README is that recording opened in the Rerun viewer. Not yet seen live on a desktop, and the map tiles could not be downloaded where it was built |
+| DimOS: the modules deploy and skills are served and called through `dimos mcp call` | **Verified** on the earlier 19-skill build; the 23-skill build is verified by unit tests and the flight tour, not by a fresh `dimos mcp call` pass |
+| Rerun view: drones, targets, trails, map dots, altitude chart and events reach the viewer through DimOS's bridge | **Verified** by flying with the bridge running and reading the saved recording back; the picture in this README is that recording opened in the Rerun viewer. Seen live on the Aorus in flight sim test 001 (`docs/flight-tests/`). The Map panel showed "Unknown view class" in that viewer, so it is now off by default and a top-down view replaces it |
 | DimOS agent → skill → drones | **Verified with DimOS's mock model** (recorded answers). This proves the wiring, not an LLM's judgement |
 | Place lookup from the place book and from typed coordinates | **Verified** end to end through DimOS |
 | All drones arrive on one ground-station port (UDP 14550) | **Verified** (`scripts/check_links.py --gcs`) |
 | Place lookup through Google Maps and OpenStreetMap | **Verified against recorded replies only.** The live services could not be reached from where this was built |
-| A real LLM flying it (Claude or OpenAI) | **Not verified**: no API key where it was built |
+| Circling a building by address: outline radius, roof height, climb above the roof, Street View photo | **Verified against mocked replies only** (`tests/test_buildings.py`). No live OpenStreetMap or Google call has been made, and the Street View panel has not been seen in the viewer |
+| Follow the leader along the leader's path, with changeable follower positions | Unit tests, and flown on three PX4 instances: see `docs/TEST_REPORT.md` |
+| A real LLM flying it (Claude or OpenAI) | **Run once, by Steve, on the Aorus** (flight sim test 001): the agent called `swarm_status` and `swarm_move` and trailing worked over a 100 m leg. It stopped between steps and needed `continue`; the instructions now tell it to run the whole sequence, which I have **not** re-tested with a model |
 | Gazebo (`scripts/sim_gazebo.sh`) | **Not verified here.** An earlier version of this launcher started three `gz_x500` on WSL, but drone 1's offboard link gave no heartbeat there and the cause was never found |
-| QGroundControl itself showing three vehicles | **Not verified** (no display where it was built). The port check above is the evidence |
+| QGroundControl itself showing three vehicles | **Partly seen** on the Aorus in test 001: vehicles 1 and 2 are visible in the screenshot; vehicle 3 is not shown in it. The port check above is the other evidence |
 | `scripts/add_building.sh` | **Not verified** |
 | Real aircraft | **Not for real aircraft.** See Safety |
 
@@ -158,7 +160,10 @@ come home
 DimOS's viewer opens by itself when you start either blueprint, if DimOS has Rerun installed (the `base` and `visualization` extras do). It shows:
 
 - **3D view**: every drone as a coloured, labelled dot with a nose arrow, a thin line down to the ground so the altitude layers are visible, and a trail. A small dot marks where each drone is being told to be; a drone sitting on its small dot has arrived. x is east, y is north, z is up, in metres from where drone 1 took off.
-- **Map**: the drones and their trails on OpenStreetMap, from their GPS coordinates. The viewer downloads the map tiles, so it needs internet.
+- **Camera footprint**: under each drone, what a fixed downward-looking camera would cover (see "A fixed camera on every drone").
+- **Top-down**: the same scene seen from straight above, north up and east to the right, so a formation shows as its flat shape. It starts centred on the takeoff point; drag to pan, scroll to zoom. It needs nothing but Rerun's 3D view.
+- **Street View**: the photo of the address last given to `swarm_orbit_place` or `swarm_street_view`.
+- **Map** (off by default): the drones and their trails on OpenStreetMap. It needs a Rerun viewer built with its `map_view` feature (a viewer without it shows "Unknown view class") and internet for the tiles. Set `DIMOS_SWARM_RERUN_MAP=1` to add it.
 - **Altitude chart**: one line per drone.
 - **Events**: behaviour changes and safety stops.
 
@@ -170,6 +175,78 @@ DIMOS_SWARM_VIEWER=none ./scripts/agent.sh    # no viewer
 ```
 
 The viewer shows what PX4 reports, not a rendered world: there are no buildings, terrain or aircraft models in it. For that you need Gazebo (`scripts/sim_gazebo.sh`).
+
+## Follow the leader: same path, changeable positions
+
+`swarm_follow_leader(leader, gap, layout)` makes one drone lead. Its real position is recorded as a trail of
+breadcrumbs, and each follower is sent to the point on that trail a set distance of path behind the leader, so
+it flies through the same corners instead of cutting across them. Where each follower sits is a
+(behind, right) offset in metres from the leader's path:
+
+| Layout | Where the followers go |
+|---|---|
+| `column` | Nose to tail on the path: drone after drone, `gap` apart |
+| `vee` | Behind the leader, alternating left and right (the first follower on the left) |
+| `echelon` | A diagonal trailing off to the right |
+| `line` | Abreast of the leader, alternating left and right |
+
+Change the layout at any time without changing who leads: `swarm_follow_layout(layout, gap)`. Place one drone
+exactly: `swarm_follow_slot(drone, behind, right)` (negative `behind` is ahead of the leader, negative `right` is
+left). A slot closer than 3 m to the leader or to another follower is refused.
+
+Limits: a sideways offset is measured square to the path, so on a bend tighter than the offset the inside
+drone's path folds over itself; keep offsets well below the turn radius. The trail is the leader's real flight, so
+its wobble and overshoot are flown by the followers too. Before the leader has moved, followers line up straight
+behind the way it faces. Drones on the **same altitude layer** that come close trigger the proximity safety stop,
+so keep the layers apart.
+
+## Circling a building by address
+
+`swarm_orbit_place("12 Example Street")` works out what to do:
+
+1. Looks the address up (place book, Google Maps, OpenStreetMap), then asks OpenStreetMap for the building at that point.
+2. Radius: how far the building's outline reaches from its centre, plus 12 m (at least 15 m).
+3. Roof height: the `height` tag, or the floor count at 3.2 m a floor. If the lowest altitude layer is under the roof plus 10 m, **all drones climb first**, and the circle starts only once they are up. If the map has no height it answers HEIGHT UNKNOWN; tell it the height (`height=`) and it carries on.
+4. Fetches a Street View photo of the address, from the nearest street and turned to face it, and shows it in the Rerun **Street View** panel so you can see which building was meant.
+
+Street View gives a picture, not a measurement: nothing here estimates size or height from the photo. Google's terms
+limit storing and analysing Street View imagery, so one photo is kept in a temporary file, replaced by the next,
+and used only to be looked at. It needs `GOOGLE_MAPS_API_KEY` with the **Street View Static API** enabled (billed per image).
+Without the key the circle still happens, without the photo. A "specified location" works too: a place-book name or
+"latitude, longitude" skips the address search.
+
+## Several commands at once
+
+The agent is told to run a multi-step request ("take off, form a vee, go 40 m north, then circle the tower") through
+to the end without asking between steps. It stops, and says which step and why, only when: a skill is refused, a
+safety stop is reported, two drones are closer than about 3 m, a battery is under 30% or a drone is in a failsafe, a
+GPS fix is poor, a move would leave the allowed range, a building's height is unknown, a place match looks wrong,
+or a step cannot be done at all. These are instructions to the model, so they are followed by judgement, not
+enforced in code. `swarm_wait` lets it wait for a long leg to finish before the next step.
+
+## A fixed camera on every drone, looking down
+
+PX4's own Gazebo model `x500_mono_cam_down` has a camera bolted under the drone, fixed (no gimbal), pointing
+straight at the ground: 1280 x 960 pixels, 30 frames a second, 100 degrees across, with the top of the picture
+toward the drone's nose. (These numbers are read from PX4's model files, `mono_cam/model.sdf`.)
+
+```bash
+CAMERA=down ./scripts/sim_gazebo.sh      # every drone is an x500_mono_cam_down (airframe 4014)
+```
+
+What works and what does not:
+
+- **Not in SIH.** `scripts/sim_sih.sh`, the simulator used for the tests and for flight test 001, has no camera and no
+  picture. A camera needs Gazebo.
+- **Gazebo itself is unverified here.** The launcher change is checked only for syntax and for PX4's model and airframe
+  existing. Gazebo has never been run where this was built, and an earlier Gazebo launch had a drone with no offboard link.
+  Try it with `CAMERA=none` first.
+- **The picture is not in DimOS or Rerun yet.** Getting Gazebo's image topic into a DimOS `Image` stream needs Gazebo's
+  Python bindings (or a bridge) on the machine that runs it, and it could not be built or tested without Gazebo. To
+  build it, run `gz topic -l | grep image` on the Aorus with the simulator up and send the topic names.
+- **What Rerun does show, in any simulator:** each drone's camera **footprint**, a rectangle on the ground with four lines
+  up to the drone, widening as it climbs (about 2.4 times the height across). It is computed from the field of view and the
+  drone's height and heading, and assumes flat ground at zero height. It is geometry, not an image.
 
 ## GPS
 
@@ -201,7 +278,7 @@ Things to know:
 
 - **The swarm stays within 1000 m of where it took off** (`DIMOS_SWARM_MAX_RANGE`). A place further away is found and reported, but not flown to. Start the simulator near the places you want to visit.
 - **A name can match the wrong place.** Every answer names what the map matched and how far away it is; check it.
-- **The map knows a footprint, not a height.** Set the altitude layers above the building before circling it.
+- **Many buildings have no height on the map.** `swarm_orbit_place` takes the roof height from OpenStreetMap's `height` tag, or estimates it from the number of floors (3.2 m each) and says so. With neither, it answers HEIGHT UNKNOWN and the agent asks you; tell it the height and it climbs 10 m above the roof before circling. A floor-count estimate can be wrong by several metres.
 - **Lookups send data out.** The place text and the swarm's approximate position go to Google or OpenStreetMap. Coordinates and place-book names are never sent anywhere.
 
 ## Skills
@@ -212,12 +289,15 @@ Things to know:
 | `swarm_formation(shape, spacing, heading)` | Form a shape around where the group is |
 | `swarm_move(north, east)` | Move the formation, or the leader in follow mode, by metres |
 | `swarm_turn(heading)` | Turn the formation to a compass heading |
-| `swarm_follow_leader(leader, gap)` | One drone leads, the rest trail it |
+| `swarm_follow_leader(leader, gap, layout)` | One drone leads, the rest fly the path it flew, in `column`, `vee`, `echelon` or `line` |
+| `swarm_follow_layout(layout, gap)` | Change where the followers sit while following |
+| `swarm_follow_slot(drone, behind, right)` | Put one follower exactly where you want it: metres behind the leader's path, metres to its right |
 | `swarm_set_altitudes(altitude, step)` | New altitude layers for all drones |
 | `swarm_set_drone_altitude(drone, altitude)` | Change one drone's height |
 | `swarm_orbit(north, east, radius, laps, speed, clockwise)` | Circle a point given in metres |
 | `swarm_orbit_gps(latitude, longitude, radius, ...)` | Circle a GPS coordinate |
-| `swarm_orbit_place(place, radius, ...)` | Circle an address or a named place |
+| `swarm_orbit_place(place, radius, ..., height)` | Circle an address or building: radius from its outline, climbs above the roof first, shows a Street View photo |
+| `swarm_street_view(place)` | Show a Street View photo of an address in the viewer; does not move |
 | `swarm_gps()` | Every drone's GPS coordinate and fix quality |
 | `swarm_goto_gps(latitude, longitude, speed)` | Fly the group to a GPS coordinate |
 | `swarm_goto_place(place, speed)` | Fly the group to an address or a named place |
@@ -225,6 +305,7 @@ Things to know:
 | `swarm_hold()` | Stop and hover |
 | `swarm_return_home()` | Fly back above the takeoff points and land |
 | `swarm_land()` | Land where they are |
+| `swarm_wait(seconds)` | Wait until every drone has arrived, then report; used between steps of a plan |
 | `swarm_status()` | Real position, altitude, mode, battery and coordinate of every drone, and the closest pair |
 | `swarm_connect()` | Retry the connection |
 
@@ -256,14 +337,17 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 ## Tests
 
 ```bash
-~/dimos/.venv/bin/python -m pytest          # 178 tests: 134 core + 34 on the DimOS layer + 10 on the Rerun view
+~/dimos/.venv/bin/python -m pytest          # 223 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
 python scripts/swarm_demo.py                # flight test, simulator running
 python scripts/swarm_demo.py --count 5      # the same with five drones (start the simulator with COUNT=5)
+python tests/flight/follow_path.py          # followers fly the leader's path through a corner, simulator running
 python tests/flight/safety_stop.py          # separation stop, simulator running
 python tests/flight/lost_link.py            # kills one autopilot in flight; restart the simulator afterwards
 ```
 
-In a Python without DimOS, `pytest` runs the 134 core tests and skips the rest (the Rerun tests need the Rerun SDK).
+In a Python without DimOS, `pytest` runs the core tests and skips the rest (the Rerun tests need the Rerun SDK).
+
+Flight sim tests run by hand on real hardware are archived in `docs/flight-tests/`; test 001 is Steve's first run on the Aorus.
 
 The agent path without an LLM, including places and GPS:
 
@@ -287,7 +371,7 @@ DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json \
 | `DIMOS_SWARM_BASE_PORT` | `14540` | Drone 1's MAVLink UDP port; drone N uses the next ones |
 | `DIMOS_SWARM_MAX_RANGE` | `1000` | Metres from the takeoff area the swarm may go |
 | `DIMOS_SWARM_PLACES_FILE` | `~/.config/dimos-px4-swarm/places.json` | Your own named places |
-| `GOOGLE_MAPS_API_KEY` | unset | Lets place lookups use Google Maps |
+| `GOOGLE_MAPS_API_KEY` | unset | Lets place lookups use Google Maps, and fetches the Street View photo (enable the **Street View Static API** on the key's project; it is billed per image) |
 | `DIMOS_SWARM_AGENT_MODEL` | Claude if `ANTHROPIC_API_KEY` is set, else DimOS's default | Agent LLM, e.g. `anthropic:claude-sonnet-5-5`, `gpt-4o` |
 
 ## Layout
@@ -303,7 +387,8 @@ DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json \
 | `dimos_swarm/behaviors/` | `formation`, `follow_leader`, `orbit`, `go_home`, and `Hold` in `base` |
 | `dimos_swarm/altitude_layers.py` | Altitude layers and their checks |
 | `dimos_swarm/geo.py` | Latitude/longitude ↔ metres in the shared frame |
-| `dimos_swarm/places.py` | Place lookup: place book, Google Maps, OpenStreetMap |
+| `dimos_swarm/places.py` | Place lookup: place book, Google Maps, OpenStreetMap; building outline and roof height |
+| `dimos_swarm/streetview.py` | Street View photo of an address, for a person to check the target |
 | `scripts/` | Simulators, QGroundControl, install, agent launcher, demo, link check, building marker |
 | `tests/` | Unit tests, flight tests, fixtures |
 | `docs/TEST_REPORT.md` | What was tested and what was measured |

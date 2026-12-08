@@ -43,6 +43,11 @@ COLORS = [
     (220, 220, 220),  # drone 8: light grey
 ]
 
+# The fixed, downward-looking camera of PX4's `x500_mono_cam_down` Gazebo model (mono_cam: 1280 x 960,
+# 1.74 rad = 100 degrees across). The picture's top edge is the way the drone's nose points.
+CAMERA_FOV_H_RAD = 1.74
+CAMERA_ASPECT = 960.0 / 1280.0   # picture height over width
+TOP_DOWN_HEIGHT_M = 120.0  # how high above the swarm the top-down camera starts
 TRAIL_POINTS = 400        # how much history each trail keeps
 TRAIL_STEP_M = 0.5        # a point is added once a drone has moved this far
 TRAIL_RESET_M = 30.0      # a jump this big means the simulator restarted: start the trail again
@@ -148,6 +153,20 @@ def render_drones(msg: Any) -> list[tuple[str, Any]]:
             rr.LineStrips3D([[(x, y, 0.0), (x, y, z)] for x, y, z in positions], colors=[(120, 120, 120)], radii=0.03),
         ),
     ]
+    # What each drone's fixed, downward-looking camera covers: a rectangle on the ground and four
+    # lines up to the drone. Geometry only; there is no picture in the simulator (SIH) it flies in.
+    footprints = [camera_footprint(x, y, z, _yaw(p)) for (x, y, z), p in zip(positions, poses)]
+    out.append(
+        (
+            "world/swarm/camera_footprint",
+            rr.LineStrips3D(
+                [corners + [corners[0]] for corners in footprints]
+                + [[pos, corner] for pos, corners in zip(positions, footprints) for corner in corners],
+                colors=[color(i) for i in range(len(poses))] + [color(i) for i in range(len(poses)) for _ in range(4)],
+                radii=0.04,
+            ),
+        )
+    )
     # One line per drone on the altitude chart. This is where "a different altitude for
     # every drone" is easiest to see.
     if _styled["count"] != len(positions):
@@ -163,6 +182,29 @@ def render_drones(msg: Any) -> list[tuple[str, Any]]:
         strip_colors = [color(i) for i, t in enumerate(_trails) if len(t) >= 2]
         out.append(("world/swarm/trails", rr.LineStrips3D(strips, colors=strip_colors, radii=0.06)))
     return out
+
+
+def camera_footprint(x: float, y: float, z: float, yaw: float) -> list[tuple[float, float, float]]:
+    """The four corners, on flat ground, of what a camera looking straight down from (x, y, z) sees.
+
+    `yaw` is the pose's angle in the x-east, y-north frame; the nose points that way, and so does the
+    top of the picture. This is geometry from the camera's field of view and the drone's height, not
+    an image: it assumes flat ground at height zero.
+    """
+    half_w = z * math.tan(CAMERA_FOV_H_RAD / 2.0)
+    half_h = half_w * CAMERA_ASPECT
+    fwd = (math.cos(yaw), math.sin(yaw))
+    right = (math.sin(yaw), -math.cos(yaw))
+    corners = []
+    for f, r in ((1, -1), (1, 1), (-1, 1), (-1, -1)):   # front-left, front-right, back-right, back-left
+        corners.append((x + fwd[0] * f * half_h + right[0] * r * half_w,
+                        y + fwd[1] * f * half_h + right[1] * r * half_w, 0.0))
+    return corners
+
+
+def _yaw(pose: Any) -> float:
+    q = pose.orientation
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 def render_targets(msg: Any) -> list[tuple[str, Any]]:
@@ -204,10 +246,44 @@ def render_gps(msg: Any) -> list[tuple[str, Any]]:
 
 
 def swarm_rerun_layout() -> Any:
-    """The window layout: 3D view on the left; map, altitude chart and event log on the right."""
+    """The window layout: a 3D view on the left; a top-down view, altitude chart and event log on the right.
+
+    The top-down view is the same 3D scene seen from straight above, with north up and east to
+    the right, so a formation is drawn as its flat shape. It starts centred on the takeoff
+    point; drag to pan and scroll to zoom. It needs nothing but Rerun's 3D view.
+
+    The street map is off by default: it needs a Rerun viewer built with its `map_view`
+    feature, and a viewer without it fills the panel with "Unknown view class". Set
+    DIMOS_SWARM_RERUN_MAP=1 to add it back if your viewer has it.
+    """
+    import os
+
     import rerun as rr
     import rerun.blueprint as rrb
 
+    right: list[Any] = [
+        rrb.Spatial3DView(
+            origin="world",
+            name="Top-down (north up, east right)",
+            background=rrb.Background(kind="SolidColor", color=[0, 0, 0]),
+            line_grid=rrb.LineGrid3D(plane=rr.components.Plane3D.XY.with_distance(0.0)),
+            eye_controls=rrb.EyeControls3D(
+                kind=rrb.Eye3DKind.Orbital,
+                position=[0.0, 0.0, TOP_DOWN_HEIGHT_M],
+                look_target=[0.0, 0.0, 0.0],
+                eye_up=[0.0, 1.0, 0.0],
+            ),
+        )
+    ]
+    shares = [4, 3, 2, 1]
+    if os.environ.get("DIMOS_SWARM_RERUN_MAP") == "1":
+        right.append(rrb.MapView(origin="map", name="Map", zoom=18.0, background=rrb.MapProvider.OpenStreetMap))
+        shares = [4, 3, 3, 2, 1]
+    right += [
+        rrb.Spatial2DView(origin="world/street_view", name="Street View"),
+        rrb.TimeSeriesView(origin="plots/altitude", name="Altitude (m above takeoff)"),
+        rrb.TextLogView(origin="world/swarm_events", name="Events"),
+    ]
     return rrb.Blueprint(
         rrb.Horizontal(
             rrb.Spatial3DView(
@@ -216,12 +292,7 @@ def swarm_rerun_layout() -> Any:
                 background=rrb.Background(kind="SolidColor", color=[0, 0, 0]),
                 line_grid=rrb.LineGrid3D(plane=rr.components.Plane3D.XY.with_distance(0.0)),
             ),
-            rrb.Vertical(
-                rrb.MapView(origin="map", name="Map", zoom=18.0, background=rrb.MapProvider.OpenStreetMap),
-                rrb.TimeSeriesView(origin="plots/altitude", name="Altitude (m above takeoff)"),
-                rrb.TextLogView(origin="world/swarm_events", name="Events"),
-                row_shares=[3, 2, 1],
-            ),
+            rrb.Vertical(*right, row_shares=shares),
             column_shares=[3, 2],
         ),
         rrb.TimePanel(state="collapsed"),

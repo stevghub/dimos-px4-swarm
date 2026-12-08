@@ -13,8 +13,14 @@ This module has TWO inputs:
   swarm_state: In[SwarmState]  from the base class: the origin, for converting the
                                answer into the swarm's own metres.
 
+It has ONE output, `street_view: Out[Image]`: a Street View photo of the address,
+which the Rerun viewer draws, so a person can see which building the drones were
+sent to. The agent cannot see that picture and does not need to; it is for the user.
+
 A lookup sends the place text, and the swarm's approximate position, to Google
-or OpenStreetMap. Nothing is sent for coordinates or place-book names.
+or OpenStreetMap. Looking up a building sends its coordinates to OpenStreetMap, and
+a Street View photo sends them to Google. Nothing is sent for coordinates or
+place-book names alone.
 """
 from __future__ import annotations
 
@@ -25,14 +31,18 @@ from typing import Any
 from dimos.agents.annotation import skill
 from dimos.core.core import rpc
 from dimos.core.module import ModuleConfig
-from dimos.core.stream import In
+from dimos.core.stream import In, Out
 from dimos.mapping.models import LatLon
+from dimos.msgs.sensor_msgs.Image import Image
 from reactivex.disposable import Disposable
 
-from .. import geo, places
+import os
+
+from .. import altitude_layers, geo, places, streetview
 from ..spec import refused
 from .base import SwarmSkillModule, logger
 
+ROOF_CLEARANCE_M = 10.0   # the lowest drone flies at least this far above a known roof
 _MIN_SECONDS_BETWEEN_LOOKUPS = 1.0   # OpenStreetMap's usage policy asks for at most one request a second
 
 
@@ -41,11 +51,12 @@ class PlacesConfig(ModuleConfig):
 
 
 class PlacesModule(SwarmSkillModule):
-    """Skills: swarm_find_place, swarm_goto_place, swarm_orbit_place."""
+    """Skills: swarm_find_place, swarm_goto_place, swarm_orbit_place, swarm_street_view."""
 
     config: PlacesConfig
 
     gps_location: In[LatLon]
+    street_view: Out[Image]   # a Street View photo of the address last looked at, for the viewer
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -69,8 +80,11 @@ class PlacesModule(SwarmSkillModule):
 
     # ---- looking a place up ------------------------------------------------------
 
-    def _find(self, place: str) -> places.Place | str:
-        """Look a place up. Returns the Place, or a sentence explaining why not."""
+    def _find(self, place: str, building: bool = False) -> places.Place | str:
+        """Look a place up. Returns the Place, or a sentence explaining why not.
+
+        With `building=True` the outline and roof height are looked up as well.
+        """
         near = (self._location.lat, self._location.lon) if self._location is not None else None
         try:
             book = places.load_place_book(self.config.places_file or None)
@@ -81,7 +95,7 @@ class PlacesModule(SwarmSkillModule):
             if wait > 0:
                 time.sleep(wait)
             try:
-                return places.find_place(place, near=near, book=book)
+                return places.find_place(place, near=near, book=book, building=building)
             except places.PlaceLookupError as exc:
                 return f"Refused: {exc}"
             finally:
@@ -107,7 +121,7 @@ class PlacesModule(SwarmSkillModule):
         Args:
             place: an address, a place name, or "latitude, longitude"
         """
-        found = self._find(place)
+        found = self._find(place, building=True)
         if isinstance(found, str):
             return found
         state = self._latest()
@@ -151,39 +165,115 @@ class PlacesModule(SwarmSkillModule):
             return self._report(f"{sentence} {answer} Call swarm_status or swarm_gps to follow progress.", wait=False)
         return self._report(f"{sentence} {answer}")
 
+    # ---- Street View -------------------------------------------------------------------
+
+    def _show_street_view(self, found: places.Place) -> str:
+        """Fetch a Street View photo of the place and send it to the viewer. Returns a sentence about it.
+
+        Never raises: a missing key or missing imagery is worth a sentence, not a failed flight.
+        """
+        key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+        if not key:
+            return "No Street View photo: set GOOGLE_MAPS_API_KEY (with the Street View Static API enabled)."
+        try:
+            view = streetview.fetch_street_view(found.lat, found.lon, key)
+            self.street_view.publish(Image.from_file(view.path))
+        except streetview.StreetViewError as exc:
+            return f"No Street View photo: {exc}."
+        except Exception as exc:
+            return f"No Street View photo ({type(exc).__name__})."
+        return f"{view.describe()} is shown in the viewer's Street View panel; check it is the right building."
+
     @skill
-    def swarm_orbit_place(
-        self, place: str = "", radius: float = 0.0, laps: float = 1.0, speed: float = 2.5, clockwise: bool = True
-    ) -> str:
-        """Circle an address, a landmark, a building or one of the user's own named places, with
-        the drones spread evenly round the circle, each at its own altitude layer and every
-        nose pointed at it. Leave radius at 0 to have it chosen from the size of the place
-        when the map knows it (otherwise 25 m is used). Make sure the altitude layers are
-        higher than the building.
+    def swarm_street_view(self, place: str = "") -> str:
+        """Show a Google Street View photo of an address or place in the viewer, facing the
+        building, so the user can see which building it is. This does not move the drones.
+        You cannot see the picture; tell the user to look at the Street View panel.
 
         Args:
             place: an address, a place name, or "latitude, longitude"
-            radius: radius of the circle in metres; 0 = choose from the place's size
+        """
+        found = self._find(place)
+        if isinstance(found, str):
+            return found
+        return f"{found.describe()}. {self._show_street_view(found)}"
+
+    @skill
+    def swarm_orbit_place(
+        self,
+        place: str = "",
+        radius: float = 0.0,
+        laps: float = 1.0,
+        speed: float = 2.5,
+        clockwise: bool = True,
+        height: float = 0.0,
+    ) -> str:
+        """Circle an address, a landmark, a building or one of the user's own named places.
+        For a building it works out what to do: the radius comes from the building's outline,
+        the drones first climb to at least 10 m above its roof (if the roof height is known or
+        given), then they spread evenly round the circle, each at its own altitude layer with
+        every nose pointed at it. A Street View photo of the address is shown in the viewer.
+
+        If the answer says HEIGHT UNKNOWN, the map has no roof height for this building: ask
+        the user how tall it is, then call this again with `height`.
+
+        Args:
+            place: an address, a place name, or "latitude, longitude"
+            radius: radius of the circle in metres; 0 = choose from the building's outline (25 m if unknown)
             laps: how many times to go round before stopping
             speed: speed along the circle in m/s
             clockwise: True for clockwise seen from above, False for counter-clockwise
+            height: the roof height in metres if the user gave it; 0 = look it up
         """
         state = self._latest()
         if state.origin is None:
             return state.text
-        found = self._find(place)
+        if not state.flying:
+            return "Not ready: the drones are on the ground. Use swarm_takeoff first."
+        found = self._find(place, building=True)
         if isinstance(found, str):
             return found
+        if height > 0:
+            found.height_m, found.height_source = float(height), "given by the user"
         sentence, north, east = self._describe(found, state)
         chosen = float(radius)
         if chosen <= 0:
             suggested = found.suggested_orbit_radius()
             if suggested is not None:
                 chosen = suggested
-                sentence += f" Radius {chosen:.0f} m chosen from its size."
+                sentence += f" Radius {chosen:.0f} m chosen from its outline."
             else:
                 chosen = 25.0
                 sentence += " Its size is not known, so the default 25 m radius is used."
+
+        # Fly above the roof. The climb happens BEFORE the circle starts, because the first
+        # leg of the circle may pass over the building.
+        layers = list(state.altitudes)
+        if found.height_m is None:
+            sentence += (
+                f" HEIGHT UNKNOWN: the map has no roof height here. The altitude layers are "
+                f"{min(layers):g} to {max(layers):g} m; make sure they clear the roof."
+            )
+        else:
+            needed = found.height_m + ROOF_CLEARANCE_M
+            if layers and min(layers) < needed:
+                raised = [a + (needed - min(layers)) for a in layers]
+                if max(raised) > altitude_layers.MAX_ALTITUDE_M:
+                    return (
+                        f"{sentence} Refused: clearing a {found.height_m:.0f} m roof needs layers up to "
+                        f"{max(raised):.0f} m, above the {altitude_layers.MAX_ALTITUDE_M:g} m limit."
+                    )
+                answer = self._fleet.fleet_set_altitudes(raised)
+                if refused(answer):
+                    return f"{sentence} {answer}"
+                sentence += f" Climbing to {min(raised):g}-{max(raised):g} m first, to clear the roof."
+                climbed = self._report(sentence, wait=True)
+                if not self._latest().settled:
+                    return f"{climbed}\nThey are still climbing, so the circle has not started. Call swarm_wait, then repeat this command."
+            else:
+                sentence += f" The layers ({min(layers):g}+ m) already clear the roof."
+
+        sentence += " " + self._show_street_view(found)
         answer = self._fleet.fleet_orbit(north, east, chosen, float(laps), float(speed), bool(clockwise))
         if refused(answer):
             return f"{sentence} {answer}"

@@ -334,6 +334,11 @@ class Fleet:
 
     # ---- changing what the fleet does ----------------------------------------
 
+    def current_targets(self) -> list[Target]:
+        """Where each drone is being told to be right now (empty when nothing is flying). For tests and displays."""
+        with self._lock:
+            return list(self._last_targets)
+
     def set_behavior(self, behavior: Behavior) -> None:
         with self._lock:
             behavior.start(self)

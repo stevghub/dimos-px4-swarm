@@ -37,7 +37,7 @@ def test_drones_get_a_dot_an_arrow_and_a_height_line_each():
     assert not any(isinstance(entry[1], rr.SeriesLines) for entry in again)
     out = {entry[0]: entry[1] for entry in again}
     assert set(out) == {
-        "world/swarm/drones", "world/swarm/heading", "world/swarm/height",
+        "world/swarm/drones", "world/swarm/heading", "world/swarm/height", "world/swarm/camera_footprint",
         "plots/altitude/drone_1", "plots/altitude/drone_2", "plots/altitude/drone_3",
     }
     assert isinstance(out["plots/altitude/drone_2"], rr.Scalars)
@@ -117,3 +117,33 @@ def test_the_bridge_accepts_what_the_renderers_return():
     bridge = pytest.importorskip("dimos.visualization.rerun.bridge")
     assert bridge.is_rerun_multi(rerun_view.render_drones(poses(pose(0, 0, 10))))
     assert bridge.is_rerun_multi(rerun_view.render_gps(poses(pose(8.5, 47.4, 500.0))))
+
+
+# ---- the downward-looking camera's footprint ------------------------------------------------------
+
+def test_a_camera_looking_straight_down_sees_a_wider_patch_from_higher_up():
+    low = rerun_view.camera_footprint(0.0, 0.0, 10.0, 0.0)
+    high = rerun_view.camera_footprint(0.0, 0.0, 30.0, 0.0)
+    width = lambda c: abs(c[1][0] - c[0][0]) + abs(c[1][1] - c[0][1])
+    assert width(high) == pytest.approx(3.0 * width(low))
+
+
+def test_the_footprint_matches_the_cameras_field_of_view_and_shape():
+    corners = rerun_view.camera_footprint(0.0, 0.0, 10.0, math.pi / 2.0)   # nose pointing north
+    across = 2.0 * 10.0 * math.tan(1.74 / 2.0)                                 # the 100 degree field of view
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    assert max(xs) - min(xs) == pytest.approx(across)                        # picture width runs east-west
+    assert max(ys) - min(ys) == pytest.approx(across * 0.75)                 # 1280 x 960: height is 3/4 of width
+    assert all(c[2] == 0.0 for c in corners)                                 # on the ground
+
+
+def test_the_top_of_the_picture_is_where_the_nose_points():
+    corners = rerun_view.camera_footprint(5.0, 5.0, 10.0, math.pi / 2.0)     # facing north
+    front = corners[:2]
+    assert all(c[1] > 5.0 for c in front)                                    # the first two corners are the far (north) edge
+
+
+def test_every_drone_gets_a_footprint_drawn():
+    out = {entry[0] for entry in rerun_view.render_drones(poses(pose(0, 0, 10), pose(3, 0, 13), pose(6, 0, 16)))}
+    assert "world/swarm/camera_footprint" in out

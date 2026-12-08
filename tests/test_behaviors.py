@@ -138,7 +138,24 @@ def test_turning_a_column_east_puts_drone_1_furthest_east(three_on_a_line):
 
 # ---- follow the leader --------------------------------------------------------------
 
-def test_followers_line_up_behind_the_leaders_real_position():
+def fly_leader(fleet, follow, legs, step=0.5, speed=2.0):
+    """Move the leader (drone 1) along straight legs, calling targets() as it goes. Returns the last targets."""
+    targets = None
+    for to_north, to_east in legs:
+        while True:
+            here = fleet.positions[0]
+            d_n, d_e = to_north - here[0], to_east - here[1]
+            dist = math.hypot(d_n, d_e)
+            if dist < 1e-6:
+                break
+            move = min(step, dist)
+            fleet.positions[0] = [here[0] + d_n / dist * move, here[1] + d_e / dist * move]
+            fleet.velocities[0] = [d_n / dist * speed, d_e / dist * speed]
+            targets = follow.targets(fleet, 0.05)
+    return targets
+
+
+def test_followers_line_up_behind_the_leader_before_it_has_moved():
     fleet = FakeFleet([(50.0, 20.0), (0.0, 0.0), (0.0, 3.0)])
     fleet.links[0].state.heading = 0.0                           # leader facing north
     follow = FollowLeader(leader=0, gap=6.0)
@@ -148,18 +165,48 @@ def test_followers_line_up_behind_the_leaders_real_position():
     assert (targets[2].north, targets[2].east) == pytest.approx((38.0, 20.0))   # 12 m behind
 
 
-def test_followers_swing_round_when_the_leader_changes_direction():
+def test_followers_fly_through_the_corner_the_leader_flew():
+    """The point of the change: a follower goes THROUGH the leader's corner, not across it."""
     fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
     follow = FollowLeader(leader=0, gap=6.0)
     follow.start(fleet)
-    fleet.velocities[0] = [0.0, 2.0]                             # leader now flying east
-    for _ in range(200):
-        targets = follow.targets(fleet, 0.05)
-    assert follow.course == pytest.approx(90.0, abs=1.0)
-    assert (targets[1].north, targets[1].east) == pytest.approx((0.0, -6.0), abs=0.2)   # west of the leader
+    # 20 m north, then 5 m east. The leader is now 5 m past the corner at (20, 0).
+    targets = fly_leader(fleet, follow, [(20.0, 0.0), (20.0, 5.0)])
+    # Follower 1 is 6 m of PATH behind: 5 m back along the east leg, 1 m further down the north leg.
+    assert (targets[1].north, targets[1].east) == pytest.approx((19.0, 0.0), abs=0.3)
+    # Follower 2 is 12 m of path behind: 7 m down the north leg from the corner.
+    assert (targets[2].north, targets[2].east) == pytest.approx((13.0, 0.0), abs=0.3)
+    # Straight-line "6 m behind the leader along its course" would have put follower 1 at
+    # roughly (20, -1): off the path. Make sure that is not what happened.
+    assert abs(targets[1].east) < 0.5
 
 
-def test_course_is_kept_while_the_leader_hovers():
+def test_a_follower_faces_along_the_path_not_along_the_leaders_heading():
+    fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
+    follow = FollowLeader(leader=0, gap=6.0)
+    follow.start(fleet)
+    targets = fly_leader(fleet, follow, [(20.0, 0.0), (20.0, 5.0)])
+    assert targets[1].yaw < 25.0 or targets[1].yaw > 335.0       # still on the north leg: nose roughly north
+
+
+def test_a_follower_is_told_to_travel_at_the_leaders_speed_along_the_path():
+    fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
+    follow = FollowLeader(leader=0, gap=6.0)
+    follow.start(fleet)
+    targets = fly_leader(fleet, follow, [(30.0, 0.0)], speed=2.0)
+    assert (targets[1].vel_north, targets[1].vel_east) == pytest.approx((2.0, 0.0), abs=0.2)
+
+
+def test_the_trail_still_works_after_a_very_long_flight():
+    fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
+    follow = FollowLeader(leader=0, gap=6.0)
+    follow.start(fleet)
+    targets = fly_leader(fleet, follow, [(400.0, 0.0)])          # more than the 250 m that is remembered
+    assert (targets[1].north, targets[1].east) == pytest.approx((394.0, 0.0), abs=0.3)
+    assert (targets[2].north, targets[2].east) == pytest.approx((388.0, 0.0), abs=0.3)
+
+
+def test_a_hovering_leader_keeps_its_last_course():
     fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
     follow = FollowLeader(leader=0, gap=6.0)
     follow.start(fleet)
@@ -179,6 +226,98 @@ def test_any_drone_can_lead():
     assert targets[1].north == pytest.approx(-10.0)
     with pytest.raises(ValueError):
         FollowLeader(leader=5).start(fleet)
+
+
+# ---- where the followers sit --------------------------------------------------------
+
+def straight_north_fleet(layout, gap=6.0):
+    fleet = FakeFleet([(50.0, 20.0), (0.0, 0.0), (0.0, 3.0)])
+    fleet.links[0].state.heading = 0.0
+    follow = FollowLeader(leader=0, gap=gap, layout=layout)
+    follow.start(fleet)
+    return fleet, follow
+
+
+def test_vee_puts_followers_behind_on_either_side():
+    fleet, follow = straight_north_fleet("vee")
+    targets = follow.targets(fleet, 0.05)
+    d = 6.0 * math.sqrt(0.5)
+    assert (targets[1].north, targets[1].east) == pytest.approx((50.0 - d, 20.0 - d))   # drone 2 left
+    assert (targets[2].north, targets[2].east) == pytest.approx((50.0 - d, 20.0 + d))   # drone 3 right
+
+
+def test_line_puts_followers_abreast_of_the_leader():
+    fleet, follow = straight_north_fleet("line")
+    targets = follow.targets(fleet, 0.05)
+    assert (targets[1].north, targets[1].east) == pytest.approx((50.0, 14.0))
+    assert (targets[2].north, targets[2].east) == pytest.approx((50.0, 26.0))
+
+
+def test_echelon_trails_off_diagonally_to_the_right():
+    fleet, follow = straight_north_fleet("echelon")
+    targets = follow.targets(fleet, 0.05)
+    d = 6.0 * math.sqrt(0.5)
+    assert (targets[1].north, targets[1].east) == pytest.approx((50.0 - d, 20.0 + d))
+    assert (targets[2].north, targets[2].east) == pytest.approx((50.0 - 2 * d, 20.0 + 2 * d))
+
+
+@pytest.mark.parametrize("layout", ["column", "vee", "echelon", "line"])
+def test_every_layout_keeps_the_drones_apart(layout):
+    fleet, follow = straight_north_fleet(layout)
+    targets = follow.targets(fleet, 0.05)
+    spots = [(t.north, t.east) for t in targets]
+    for a, b in itertools.combinations(spots, 2):
+        assert gap(a, b) >= 6.0 - 1e-6
+
+
+def test_the_layout_can_be_changed_while_following():
+    fleet, follow = straight_north_fleet("column")
+    follow.targets(fleet, 0.05)
+    follow.set_layout("line", 8.0)
+    targets = follow.targets(fleet, 0.05)
+    assert follow.layout == "line" and follow.gap == 8.0
+    assert (targets[1].north, targets[1].east) == pytest.approx((50.0, 12.0))
+    assert (targets[2].north, targets[2].east) == pytest.approx((50.0, 28.0))
+
+
+def test_one_drone_can_be_placed_by_hand_and_the_others_stay_put():
+    fleet, follow = straight_north_fleet("column")
+    before = follow.targets(fleet, 0.05)
+    follow.set_slot(1, behind=0.0, right=-10.0)                  # drone 2, level with the leader, 10 m left
+    after = follow.targets(fleet, 0.05)
+    assert follow.layout == "custom"
+    assert (after[1].north, after[1].east) == pytest.approx((50.0, 10.0))
+    assert (after[2].north, after[2].east) == pytest.approx((before[2].north, before[2].east))
+
+
+def test_a_slot_on_top_of_another_drone_or_the_leader_is_refused():
+    fleet, follow = straight_north_fleet("column")
+    with pytest.raises(ValueError):
+        follow.set_slot(1, behind=12.0, right=0.0)               # exactly where drone 3 sits
+    with pytest.raises(ValueError):
+        follow.set_slot(1, behind=1.0, right=1.0)                # almost on the leader
+    with pytest.raises(ValueError):
+        follow.set_slot(0, behind=6.0, right=0.0)                # the leader is not a follower
+    assert follow.slot(1) == (6.0, 0.0)                          # a refused change changes nothing
+
+
+def test_unknown_layouts_are_refused():
+    with pytest.raises(ValueError):
+        FollowLeader(layout="spiral")
+    fleet, follow = straight_north_fleet("column")
+    with pytest.raises(ValueError):
+        follow.set_layout("spiral")
+
+
+def test_a_sideways_offset_stays_square_to_the_path_on_a_corner():
+    """A drone 6 m to the right of a leader flying north then east is on the leader's right at all times."""
+    fleet = FakeFleet([(0.0, 0.0), (-6.0, 0.0), (-12.0, 0.0)])
+    follow = FollowLeader(leader=0, gap=6.0, layout="line")
+    follow.start(fleet)
+    targets = fly_leader(fleet, follow, [(30.0, 0.0)])
+    # Leader flying north: drone 3 (even follower) is 6 m east, drone 2 is 6 m west.
+    assert targets[2].east == pytest.approx(targets[0].east + 6.0, abs=0.3)
+    assert targets[1].east == pytest.approx(targets[0].east - 6.0, abs=0.3)
 
 
 # ---- orbit ------------------------------------------------------------------------------

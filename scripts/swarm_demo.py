@@ -195,32 +195,92 @@ def main() -> int:
             follow = FollowLeader(leader=0, gap=args.spacing, speed=2.0)
             fleet.set_behavior(follow)
             settle(30)
-            gap_errors: list[float] = []
+            leader_path: list[tuple[float, float]] = []   # where the leader has really been
+            path_length = [0.0]
+            off_path: list[float] = []        # how far each follower is from that path, once they have caught up
+            off_where: list[tuple[int, float]] = []   # which follower, and how far the leader had flown, for each
+            locked_on: set[int] = set()        # followers that have reached their place on the path at least once
+            corner_miss: list[float] = []     # how close each follower came to the corner the leader turned at
+            start_n, start_e, _ = fleet.position(0)
+            corner = (start_n + 40.0, start_e)
 
-            def gaps() -> None:
+            def distance_to_path(n: float, e: float) -> float:
+                best = math.inf
+                for (n1, e1), (n2, e2) in zip(leader_path, leader_path[1:]):
+                    seg_n, seg_e = n2 - n1, e2 - e1
+                    length2 = seg_n * seg_n + seg_e * seg_e
+                    t = 0.0 if length2 < 1e-9 else max(0.0, min(1.0, ((n - n1) * seg_n + (e - e1) * seg_e) / length2))
+                    best = min(best, math.hypot(n - (n1 + t * seg_n), e - (e1 + t * seg_e)))
+                return best
+
+            def on_the_path() -> None:
                 ln, le, _ = fleet.position(0)
-                speed = math.hypot(*fleet.velocity(0))
-                if speed < 1.5:
-                    return  # only judge the trail while the leader is properly under way
-                place = 0
+                if not leader_path or math.hypot(ln - leader_path[-1][0], le - leader_path[-1][1]) >= 0.5:
+                    if leader_path:
+                        path_length[0] += math.hypot(ln - leader_path[-1][0], le - leader_path[-1][1])
+                    leader_path.append((ln, le))
+                if math.hypot(*fleet.velocity(0)) < 1.0:
+                    return   # judge only while the leader is under way
+                targets = fleet.current_targets()
                 for i in range(1, fleet.count):
-                    place += 1
                     n, e, _ = fleet.position(i)
-                    gap_errors.append(abs(geo.distance(ln, le, n, e) - args.spacing * place))
+                    # A follower is judged only once it has reached its own place on the path. Before
+                    # that it is still flying to it, which is catching up and not a tracking error.
+                    # ... and only once the leader has flown further than this follower trails it by, because
+                    # until then the follower's place is on the straight line behind the start, not on the path.
+                    if path_length[0] < follow.slot(i)[0] + 2.0:
+                        continue
+                    if i not in locked_on:
+                        if targets and math.hypot(n - targets[i].north, e - targets[i].east) < 1.5:
+                            locked_on.add(i)
+                        else:
+                            continue
+                    off_path.append(distance_to_path(n, e))
+                    off_where.append((i + 1, path_length[0]))
+                    if le > start_e + 0.5 or ln > start_n + 30.0:   # in the last stretch before and after the corner
+                        corner_miss.append(math.hypot(n - corner[0], e - corner[1]))
 
             follow.lead_by(40.0, 0.0)
-            wait(24.0, gaps)
+            wait(24.0, on_the_path)
             follow.lead_by(0.0, 40.0)
-            wait(26.0, gaps)
+            wait(26.0, on_the_path)
             settle(30)
-            worst_gap = max(gap_errors) if gap_errors else float("nan")
-            mean_gap = sum(gap_errors) / len(gap_errors) if gap_errors else float("nan")
+            worst_off = max(off_path) if off_path else float("nan")
+            mean_off = sum(off_path) / len(off_path) if off_path else float("nan")
             ln, le, _ = fleet.position(0)
             behind = all(fleet.position(i)[1] < le - 2.0 for i in range(1, fleet.count))  # leader went east last
             record(
-                "follow the leader",
-                bool(gap_errors) and mean_gap < 2.0 and behind,
-                f"gap error while travelling: mean {mean_gap:.2f} m, worst {worst_gap:.2f} m; followers trail behind: {behind}",
+                "follow the leader: same path",
+                bool(off_path) and worst_off < 2.0 and behind,
+                f"distance from the leader's flown path: mean {mean_off:.2f} m, worst {worst_off:.2f} m"
+                + (f" (drone {off_where[off_path.index(worst_off)][0]}, leader {off_where[off_path.index(worst_off)][1]:.0f} m along)" if off_path else "")
+                + f"; followers trail behind: {behind}",
+            )
+            nearest = min(corner_miss) if corner_miss else float("nan")
+            record(
+                "follow the leader: through the corner",
+                bool(corner_miss) and nearest < 1.0,
+                f"closest a follower came to the corner the leader turned at: {nearest:.2f} m",
+            )
+
+            # Change where the followers sit while they follow: a vee behind the leader, drone 2 left, drone 3 right.
+            follow.set_layout("vee", args.spacing)
+            follow.lead_by(0.0, 20.0)
+            wait(14.0)
+            settle(40)
+            ln, le, _ = fleet.position(0)
+            sideways = [fleet.position(i)[0] - ln for i in range(1, fleet.count)]   # heading east: left is north
+            want = args.spacing * math.sqrt(0.5)
+            vee_ok = (
+                fleet.count == 3
+                and abs(sideways[0] - want) < 2.0
+                and abs(sideways[1] + want) < 2.0
+                and all(fleet.position(i)[1] < le - 2.0 for i in range(1, fleet.count))
+            ) if fleet.count == 3 else True
+            record(
+                "follow the leader: vee layout",
+                vee_ok,
+                "sideways offsets (left +, right -) " + ", ".join(f"{x:+.1f}" for x in sideways) + f" m, wanted +/-{want:.1f}",
             )
 
             # ---- change the altitude layers --------------------------------------------

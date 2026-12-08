@@ -50,9 +50,14 @@ class Place:
     source: str                  # "place book", "Google Maps", "OpenStreetMap" or "coordinates"
     address: str = ""
     size_m: float | None = None  # the longest side of its outline in metres, when the map knows it
+    reach_m: float | None = None      # how far its outline reaches from its centre, when the map has the outline
+    height_m: float | None = None     # roof height in metres, when the map knows it
+    height_source: str = ""           # where that height came from, for the answer
 
     def suggested_orbit_radius(self) -> float | None:
         """A radius that circles the place clear of its walls, or None if its size is unknown or too big."""
+        if self.reach_m is not None and self.reach_m * 2.0 <= _MAX_BUILDING_SIZE_M:
+            return max(_MIN_ORBIT_RADIUS_M, math.ceil(self.reach_m + _ORBIT_MARGIN_M))
         if self.size_m is None or self.size_m > _MAX_BUILDING_SIZE_M:
             return None
         return max(_MIN_ORBIT_RADIUS_M, math.ceil(self.size_m / 2.0 + _ORBIT_MARGIN_M))
@@ -63,6 +68,8 @@ class Place:
             text += f", {self.address}"
         if self.size_m is not None and self.size_m <= _MAX_BUILDING_SIZE_M:
             text += f", about {self.size_m:.0f} m across"
+        if self.height_m is not None:
+            text += f", roof about {self.height_m:.0f} m high ({self.height_source})"
         return text
 
 
@@ -203,6 +210,82 @@ def from_osm(query: str, near: tuple[float, float] | None = None, fetch=None) ->
     )
 
 
+OSM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
+_FLOOR_HEIGHT_M = 3.2          # a floor, for turning "building:levels" into a height
+_NOT_A_BUILDING = {"highway", "boundary", "landuse", "natural", "waterway", "railway", "place"}
+
+
+def _parse_height(text: str) -> float | None:
+    """OpenStreetMap writes heights as "45", "45 m", "12.5" or "150 ft". Anything else is ignored."""
+    match = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*(m|ft|feet|')?\s*$", str(text))
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    if match.group(2) in ("ft", "feet", "'"):
+        value *= 0.3048
+    return value if 0.0 < value < 1000.0 else None
+
+
+def _outline_reach_m(geometry: dict, lat: float, lon: float) -> float | None:
+    """How far a building's outline reaches from (lat, lon), in metres."""
+    rings: list = []
+    if geometry.get("type") == "Polygon":
+        rings = geometry.get("coordinates", [])[:1]
+    elif geometry.get("type") == "MultiPolygon":
+        rings = [poly[0] for poly in geometry.get("coordinates", []) if poly]
+    reach = None
+    for ring in rings:
+        for point in ring:
+            north, east = geo.to_north_east(float(point[1]), float(point[0]), lat, lon)
+            far = math.hypot(north, east)
+            reach = far if reach is None else max(reach, far)
+    return reach
+
+
+def building_at(lat: float, lon: float, fetch=None) -> dict | None:
+    """What OpenStreetMap knows about the building at a point: its outline reach and roof height.
+
+    Uses Nominatim's reverse lookup at building zoom. Returns None when the point is
+    not inside a mapped building. Both numbers are optional: many buildings are mapped
+    without a height, and a height missing here means "unknown", never "zero".
+    """
+    params = {
+        "lat": f"{lat:.7f}", "lon": f"{lon:.7f}", "format": "jsonv2", "zoom": "18",
+        "extratags": "1", "polygon_geojson": "1",
+    }
+    request = urllib.request.Request(
+        OSM_REVERSE_URL + "?" + urllib.parse.urlencode(params), headers={"User-Agent": USER_AGENT}
+    )
+    result = json.loads((fetch or _fetch)(request))
+    if not isinstance(result, dict) or "error" in result or result.get("category") in _NOT_A_BUILDING:
+        return None
+    extra = result.get("extratags") or {}
+    reach = _outline_reach_m(result.get("geojson") or {}, lat, lon)
+    height, source = None, ""
+    if "height" in extra and _parse_height(extra["height"]) is not None:
+        height, source = _parse_height(extra["height"]), "OpenStreetMap height tag"
+    elif "building:levels" in extra and _parse_height(extra["building:levels"]) is not None:
+        levels = _parse_height(extra["building:levels"])
+        height, source = levels * _FLOOR_HEIGHT_M, f"estimated from {levels:g} floors"
+    if reach is None and height is None:
+        return None
+    return {"reach_m": reach, "height_m": height, "height_source": source}
+
+
+def add_building_info(place: Place, fetch=None) -> Place:
+    """Fill in the outline and roof height of a place from OpenStreetMap. A failure leaves it as it was."""
+    try:
+        info = building_at(place.lat, place.lon, fetch)
+    except Exception:
+        return place
+    if info:
+        if place.reach_m is None:
+            place.reach_m = info["reach_m"]
+        if place.height_m is None:
+            place.height_m, place.height_source = info["height_m"], info["height_source"]
+    return place
+
+
 def _fetch(request: urllib.request.Request) -> bytes:
     with urllib.request.urlopen(request, timeout=_TIMEOUT_S) as response:
         return response.read()
@@ -211,7 +294,7 @@ def _fetch(request: urllib.request.Request) -> bytes:
 # ---- all three together ---------------------------------------------------------------------------
 
 
-def find_place(
+def _find_place(
     query: str,
     near: tuple[float, float] | None = None,
     book: dict[str, dict] | None = None,
@@ -253,3 +336,18 @@ def find_place(
     except Exception as exc:
         tried.append(f"OpenStreetMap failed ({type(exc).__name__}: {exc})")
     raise PlaceLookupError(f"Could not find '{query}': " + "; ".join(tried) + ".")
+
+
+def find_place(
+    query: str,
+    near: tuple[float, float] | None = None,
+    book: dict[str, dict] | None = None,
+    google_key: str | None = None,
+    fetch=None,
+    building: bool = False,
+) -> Place:
+    """Look a place up (see `_find_place`); with `building=True`, also fetch its outline and roof height."""
+    found = _find_place(query, near, book, google_key, fetch)
+    if building:
+        add_building_info(found, fetch)
+    return found
