@@ -1,0 +1,500 @@
+"""The fleet: several PX4 drones flown as one group.
+
+`Fleet` owns one `Px4Link` per drone and runs a single control loop. On every
+tick (20 times a second by default) the loop:
+
+  1. reads telemetry from every drone,
+  2. asks the active behaviour where each drone should be,
+  3. moves each drone's *reference* toward that target, no faster than the
+     speed limits allow,
+  4. sends the reference to PX4 as a position setpoint with a velocity hint,
+  5. checks that no two airborne drones are too close.
+
+The reference in step 3 is what keeps motion smooth and synchronised. A
+behaviour may say "be 40 m north" in one jump; the reference walks there at a
+steady speed and PX4 follows the reference. All drones are stepped in the same
+tick from the same clock, which is what "moving simultaneously" means here.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass
+
+from . import geo
+from .altitude_layers import stacked
+from .behaviors.base import Behavior, Hold, Target
+from .px4_link import Px4Link
+
+
+@dataclass
+class Reference:
+    """Where one drone is currently being told to be."""
+
+    north: float = 0.0
+    east: float = 0.0
+    alt: float = 0.0
+    yaw: float = 0.0
+    vel_north: float = 0.0
+    vel_east: float = 0.0
+    vel_up: float = 0.0
+    acc_north: float = 0.0        # how the reference's velocity is changing, m/s^2
+    acc_east: float = 0.0
+    catch_speed: float = 0.0      # how fast the reference is currently closing on its target
+    streaming: bool = False       # are we sending setpoints to this drone?
+    on_ground_wait: bool = False  # streaming, but not yet allowed to climb (before arming)
+
+
+def default_connections(count: int = 3, base_port: int = 14540) -> list[str]:
+    """PX4 SITL sends instance N's offboard link to UDP 14540 + N."""
+    return [f"udpin:0.0.0.0:{base_port + i}" for i in range(count)]
+
+
+class Fleet:
+    def __init__(
+        self,
+        connections: list[str] | None = None,
+        rate_hz: float = 20.0,
+        max_speed: float = 4.0,          # m/s, horizontal limit for every reference
+        max_climb: float = 1.5,          # m/s, vertical limit
+        max_yaw_rate: float = 60.0,      # deg/s
+        min_horizontal: float = 2.0,     # m; closer than this AND within min_vertical = too close
+        min_vertical: float = 1.5,       # m
+        reaction_time: float = 1.5,      # s; two drones closing fast are stopped this much earlier
+        max_accel: float = 1.5,          # m/s^2, how hard a reference speeds up and slows down
+    ) -> None:
+        self.links = [Px4Link(i, c) for i, c in enumerate(connections or default_connections())]
+        self.count = len(self.links)
+        self.rate_hz = rate_hz
+        self.max_speed = max_speed
+        self.max_climb = max_climb
+        self.max_yaw_rate = max_yaw_rate
+        self.min_horizontal = min_horizontal
+        self.min_vertical = min_vertical
+        self.reaction_time = reaction_time
+        self.max_accel = max_accel
+
+        self.origin: tuple[float, float] | None = None   # (lat, lon) of the shared frame
+        self.home: list[tuple[float, float]] = [(0.0, 0.0)] * self.count  # each drone's start, north/east
+        self.altitudes: list[float] = stacked(10.0, 3.0, self.count)      # altitude layer per drone
+        self.refs = [Reference() for _ in range(self.count)]
+        self.behavior: Behavior | None = None
+        self.events: list[str] = []      # things worth telling the user (safety stops, lost links)
+
+        self._lock = threading.RLock()
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._last_targets: list[Target] = []
+        self.tick_count = 0
+        self.worst_tick_s = 0.0
+
+    # ---- connecting --------------------------------------------------------
+
+    def connect(self, timeout: float = 30.0) -> tuple[bool, str]:
+        """Connect to every drone, fix the shared origin, start the control loop."""
+        results: list[bool] = [False] * self.count
+
+        def _connect(i: int) -> None:
+            results[i] = self.links[i].connect(timeout)
+
+        threads = [threading.Thread(target=_connect, args=(i,), daemon=True) for i in range(self.count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        missing = [self.links[i].name for i, ok in enumerate(results) if not ok]
+        if missing:
+            ports = ", ".join(self.links[i].connection_string for i, ok in enumerate(results) if not ok)
+            return False, f"No heartbeat from {', '.join(missing)} ({ports}). Is the simulator running?"
+
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="fleet-loop", daemon=True)
+        self._thread.start()
+
+        # The shared origin is drone 1's position. Wait until every drone has reported one.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if all(link.state.lat is not None for link in self.links):
+                break
+            time.sleep(0.1)
+        else:
+            return False, "Connected, but not every drone is reporting a GPS position yet."
+        with self._lock:
+            first = self.links[0].state
+            self.origin = (first.lat, first.lon)  # type: ignore[assignment]
+            self.home = [self.position(i)[:2] for i in range(self.count)]
+        for link in self.links:
+            link.request_home()
+        ids = ", ".join(f"{link.name} = system {link.target_system}" for link in self.links)
+        return True, f"Connected to {self.count} drones ({ids})."
+
+    def close(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        for link in self.links:
+            link.close()
+
+    # ---- reading the fleet --------------------------------------------------
+
+    def position(self, i: int) -> tuple[float, float, float]:
+        """Where drone `i` really is: (north, east, altitude) in the shared frame."""
+        s = self.links[i].state
+        if self.origin is None or s.lat is None or s.lon is None:
+            return 0.0, 0.0, s.rel_alt
+        north, east = geo.to_north_east(s.lat, s.lon, self.origin[0], self.origin[1])
+        return north, east, s.rel_alt
+
+    def velocity(self, i: int) -> tuple[float, float]:
+        s = self.links[i].state
+        return s.vel_north, s.vel_east
+
+    def airborne(self, i: int) -> bool:
+        s = self.links[i].state
+        return s.armed and s.rel_alt > 1.0
+
+    def closest_pair(self) -> tuple[int, int, float, float] | None:
+        """(i, j, horizontal metres, vertical metres) for the two airborne drones nearest each other."""
+        best: tuple[int, int, float, float] | None = None
+        for i in range(self.count):
+            for j in range(i + 1, self.count):
+                if not (self.airborne(i) and self.airborne(j)):
+                    continue
+                ni, ei, ai = self.position(i)
+                nj, ej, aj = self.position(j)
+                h, v = math.hypot(ni - nj, ei - ej), abs(ai - aj)
+                if best is None or math.hypot(h, v) < math.hypot(best[2], best[3]):
+                    best = (i, j, h, v)
+        return best
+
+    def _conflict(self) -> tuple[int, int, float, float, float] | None:
+        """Two airborne drones on the same altitude layer that are too close, or about to be.
+
+        "About to be" uses their closing speed: drones approaching each other
+        at 4 m/s are stopped `reaction_time` seconds of travel earlier than
+        drones that are drifting together slowly.
+        Returns (i, j, horizontal m, vertical m, closing m/s) or None.
+        """
+        for i in range(self.count):
+            for j in range(i + 1, self.count):
+                if not (self.airborne(i) and self.airborne(j)):
+                    continue
+                ni, ei, ai = self.position(i)
+                nj, ej, aj = self.position(j)
+                h, v = math.hypot(ni - nj, ei - ej), abs(ai - aj)
+                if v >= self.min_vertical:
+                    continue
+                closing = 0.0
+                if h > 0.01:
+                    vi, vj = self.velocity(i), self.velocity(j)
+                    # Rate at which the horizontal gap is shrinking (positive = getting closer).
+                    closing = -((ni - nj) * (vi[0] - vj[0]) + (ei - ej) * (vi[1] - vj[1])) / h
+                if h < self.min_horizontal + max(0.0, closing) * self.reaction_time:
+                    return i, j, h, v, closing
+        return None
+
+    def target_errors(self) -> list[tuple[float, float]]:
+        """Per drone: (horizontal, vertical) distance from where the behaviour wants it."""
+        with self._lock:
+            targets = list(self._last_targets)
+        errors = []
+        for i, tgt in enumerate(targets):
+            north, east, alt = self.position(i)
+            errors.append((math.hypot(tgt.north - north, tgt.east - east), abs(tgt.alt - alt)))
+        return errors
+
+    def settled(self, horizontal: float = 0.5, vertical: float = 0.5, yaw: float = 15.0) -> bool:
+        """True when every drone has stopped being moved and is sitting on its target.
+
+        Two things must hold for each drone: its reference has finished walking
+        to the target, and the drone itself is within tolerance of it.
+        """
+        with self._lock:
+            targets = list(self._last_targets)
+            refs = [(r.north, r.east, r.alt) for r in self.refs]
+        if not targets:
+            return False
+        for i, tgt in enumerate(targets):
+            ref_north, ref_east, ref_alt = refs[i]
+            if math.hypot(tgt.north - ref_north, tgt.east - ref_east) > 0.2 or abs(tgt.alt - ref_alt) > 0.2:
+                return False
+            north, east, alt = self.position(i)
+            if math.hypot(tgt.north - north, tgt.east - east) > horizontal or abs(tgt.alt - alt) > vertical:
+                return False
+            if tgt.yaw is not None and abs(geo.wrap_180(tgt.yaw - self.links[i].state.heading)) > yaw:
+                return False
+        return True
+
+    def wait_until_settled(self, timeout: float = 45.0, horizontal: float = 0.5, vertical: float = 0.5) -> bool:
+        """Block until every drone is at its target (or the behaviour finished), or time runs out."""
+        deadline = time.monotonic() + timeout
+        time.sleep(2.0 / self.rate_hz)  # let the loop pick up a behaviour that was just set
+        while time.monotonic() < deadline:
+            if self.settled(horizontal, vertical):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def status_text(self) -> str:
+        lines = []
+        for i, link in enumerate(self.links):
+            s = link.state
+            north, east, alt = self.position(i)
+            battery = f", battery {s.battery_pct}%" if s.battery_pct >= 0 else ""
+            lines.append(
+                f"{link.name}: {north:+.1f} m north, {east:+.1f} m east, altitude {alt:.1f} m, "
+                f"heading {s.heading:.0f}, mode {s.mode_name}, {'armed' if s.armed else 'disarmed'}{battery}"
+            )
+        pair = self.closest_pair()
+        if pair is not None:
+            i, j, h, v = pair
+            lines.append(f"closest pair: drones {i + 1} and {j + 1}, {h:.1f} m apart horizontally, {v:.1f} m vertically")
+        lines.append(f"behaviour: {self.behavior.describe() if self.behavior else 'none (on the ground)'}")
+        lines.append("altitude layers: " + ", ".join(f"{a:g} m" for a in self.altitudes))
+        if self.events:
+            lines.append("recent events: " + " | ".join(self.events[-3:]))
+        return "\n".join(lines)
+
+    # ---- changing what the fleet does ----------------------------------------
+
+    def set_behavior(self, behavior: Behavior) -> None:
+        with self._lock:
+            behavior.start(self)
+            self.behavior = behavior
+            self._last_targets = behavior.targets(self, 0.0)
+
+    def set_altitudes(self, altitudes: list[float]) -> None:
+        with self._lock:
+            self.altitudes = list(altitudes)
+
+    def flying(self) -> bool:
+        return any(ref.streaming for ref in self.refs)
+
+    def takeoff(self, altitudes: list[float] | None = None, timeout: float = 60.0) -> tuple[bool, str]:
+        """Arm every drone and climb each to its own altitude layer."""
+        if self.origin is None:
+            return False, "Not connected."
+        if self.flying():
+            return False, "Already flying. Use the behaviours to move, or land first."
+        stale = [link.name for link in self.links if link.state.position_age() > 2.0]
+        if stale:
+            return False, f"No fresh position from {', '.join(stale)}."
+        if altitudes is not None:
+            self.set_altitudes(altitudes)
+
+        # 1. Start streaming "stay exactly here" setpoints. PX4 refuses OFFBOARD
+        #    mode unless setpoints are already arriving.
+        with self._lock:
+            for i, ref in enumerate(self.refs):
+                north, east, alt = self.position(i)
+                ref.north, ref.east, ref.alt = north, east, alt
+                ref.yaw = self.links[i].state.heading
+                ref.vel_north = ref.vel_east = ref.vel_up = 0.0
+                ref.acc_north = ref.acc_east = 0.0
+                ref.catch_speed = 0.0
+                ref.on_ground_wait = True
+                ref.streaming = True
+            self.home = [(ref.north, ref.east) for ref in self.refs]
+            self.set_behavior(Hold())
+        time.sleep(1.5)
+
+        # 2. OFFBOARD mode, then arm, one drone after another.
+        for link in self.links:
+            ok, why = self._retry(lambda link=link: link.set_mode("OFFBOARD"))
+            if ok:
+                ok, why = self._retry(link.arm)
+            if not ok:
+                self._abort_takeoff()
+                hint = " Start QGroundControl: PX4 will not arm without a ground station." if "GCS" in why else ""
+                return False, f"{link.name}: {why}.{hint}"
+
+        # 3. Let the references climb.
+        with self._lock:
+            for ref in self.refs:
+                ref.on_ground_wait = False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if all(abs(self.position(i)[2] - self.altitudes[i]) < 0.7 for i in range(self.count)):
+                return True, "All drones at altitude."
+            if not all(link.state.armed for link in self.links):
+                self._abort_takeoff()
+                return False, "A drone disarmed during the climb."
+            time.sleep(0.2)
+        return False, "Takeoff timed out before every drone reached its altitude."
+
+    def land(self, timeout: float = 90.0) -> tuple[bool, str]:
+        """Land every drone where it is."""
+        problems = []
+        for i, link in enumerate(self.links):
+            if not link.state.armed:
+                self.refs[i].streaming = False
+                continue
+            ok, why = self._retry(lambda link=link: link.set_mode("LAND"))
+            if ok:
+                # Only stop the setpoints once PX4 has left OFFBOARD, or it
+                # would see "offboard signal lost" and trigger its failsafe.
+                self.refs[i].streaming = False
+            else:
+                problems.append(f"{link.name}: {why}")
+        if problems:
+            return False, "; ".join(problems)
+        with self._lock:
+            self.behavior = None
+            self._last_targets = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not any(link.state.armed for link in self.links):
+                return True, "All drones landed and disarmed."
+            time.sleep(0.3)
+        return False, "Landing started, but not every drone has disarmed yet."
+
+    # ---- the control loop -----------------------------------------------------
+
+    def _loop(self) -> None:
+        period = 1.0 / self.rate_hz
+        last = time.monotonic()
+        next_tick = last
+        while self._running:
+            now = time.monotonic()
+            dt = min(now - last, 0.5)
+            last = now
+            try:
+                self._tick(dt)
+            except Exception as exc:  # keep flying the others if one tick goes wrong
+                self._event(f"control loop error: {exc!r}")
+            self.tick_count += 1
+            self.worst_tick_s = max(self.worst_tick_s, time.monotonic() - now)
+            next_tick += period
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_tick = time.monotonic()  # we fell behind; do not try to catch up in a burst
+
+    def _tick(self, dt: float) -> None:
+        for link in self.links:
+            link.poll()
+        if self.origin is None:
+            return
+        with self._lock:
+            if self.behavior is not None:
+                self._last_targets = self.behavior.targets(self, dt)
+            targets = self._last_targets
+            for i, ref in enumerate(self.refs):
+                if not ref.streaming:
+                    continue
+                if i < len(targets):
+                    self._advance_reference(ref, targets[i], dt)
+                lat, lon = geo.to_lat_lon(ref.north, ref.east, self.origin[0], self.origin[1])
+                self.links[i].send_setpoint(
+                    lat, lon, ref.alt, ref.vel_north, ref.vel_east, -ref.vel_up, ref.yaw, ref.acc_north, ref.acc_east
+                )
+            self._safety_check()
+
+    def _advance_reference(self, ref: Reference, target: Target, dt: float) -> None:
+        """Move one reference toward its target, within the speed and acceleration limits.
+
+        Horizontal motion has two parts:
+          1. ride along with the target, if the behaviour says the target is moving;
+          2. close whatever gap is left, speeding up gently and slowing down
+             before arrival so the drone does not overshoot.
+        The braking rule is the one for any stopping distance: from speed v you
+        need v*v / (2*a) metres to stop, so at distance d the most you may be
+        doing is sqrt(2*a*d).
+        """
+        if dt <= 0.0:
+            return
+        if ref.on_ground_wait:
+            ref.vel_north = ref.vel_east = ref.vel_up = 0.0
+            ref.acc_north = ref.acc_east = 0.0
+            ref.catch_speed = 0.0
+            return
+        old_vel_north, old_vel_east = ref.vel_north, ref.vel_east
+        # 1. Ride along with a moving target.
+        ride_north, ride_east = target.vel_north, target.vel_east
+        ride_speed = math.hypot(ride_north, ride_east)
+        if ride_speed > self.max_speed:
+            ride_north, ride_east = ride_north / ride_speed * self.max_speed, ride_east / ride_speed * self.max_speed
+            ride_speed = self.max_speed
+        ref.north += ride_north * dt
+        ref.east += ride_east * dt
+        # 2. Close the remaining gap.
+        d_north, d_east = target.north - ref.north, target.east - ref.east
+        dist = math.hypot(d_north, d_east)
+        allowed = min(
+            max(self.max_speed - ride_speed, 0.5),      # stay inside the overall speed limit
+            math.sqrt(2.0 * self.max_accel * dist),     # slow down in time to stop on the target
+            ref.catch_speed + self.max_accel * dt,      # do not jump to full speed from rest
+        )
+        step = min(dist, allowed * dt)
+        catch_north = catch_east = 0.0
+        if dist > 1e-6:
+            ref.north += d_north / dist * step
+            ref.east += d_east / dist * step
+            catch_north, catch_east = d_north / dist * step / dt, d_east / dist * step / dt
+        ref.catch_speed = step / dt
+        ref.vel_north, ref.vel_east = ride_north + catch_north, ride_east + catch_east
+        # Acceleration is simply how much the velocity changed this tick (capped, so one
+        # odd tick cannot ask PX4 for a violent lurch).
+        limit = 2.0 * self.max_accel
+        ref.acc_north = max(-limit, min(limit, (ref.vel_north - old_vel_north) / dt))
+        ref.acc_east = max(-limit, min(limit, (ref.vel_east - old_vel_east) / dt))
+        # Vertical, with the same slow-down-before-arrival rule.
+        d_alt = target.alt - ref.alt
+        climb_rate = min(self.max_climb, math.sqrt(2.0 * 1.0 * abs(d_alt)))
+        climb = max(-climb_rate * dt, min(climb_rate * dt, d_alt))
+        ref.alt += climb
+        ref.vel_up = climb / dt
+        # Yaw: turn the short way round, at most max_yaw_rate.
+        if target.yaw is not None:
+            turn = geo.wrap_180(target.yaw - ref.yaw)
+            turn = max(-self.max_yaw_rate * dt, min(self.max_yaw_rate * dt, turn))
+            ref.yaw = (ref.yaw + turn) % 360.0
+
+    def _safety_check(self) -> None:
+        """Freeze the fleet if two airborne drones get too close or a link goes quiet."""
+        if isinstance(self.behavior, Hold) and getattr(self.behavior, "safety", False):
+            return  # already stopped; do not stack events
+        reason = None
+        conflict = self._conflict()
+        if conflict is not None:
+            i, j, h, v, closing = conflict
+            reason = (
+                f"drones {i + 1} and {j + 1} are {h:.1f} m apart horizontally and {v:.1f} m vertically"
+                + (f", closing at {closing:.1f} m/s" if closing > 0.3 else "")
+            )
+        for i, link in enumerate(self.links):
+            if self.refs[i].streaming and link.state.position_age() > 2.0:
+                reason = f"no telemetry from {link.name} for 2 s"
+        if reason is not None and self.behavior is not None:
+            stop = Hold(use_actual_position=True)
+            stop.safety = True  # type: ignore[attr-defined]
+            stop.name = "hold (safety stop)"
+            self.set_behavior(stop)
+            self._event(f"SAFETY STOP: {reason}. Holding position.")
+
+    # ---- small helpers ----------------------------------------------------------
+
+    def _event(self, text: str) -> None:
+        self.events.append(f"{time.strftime('%H:%M:%S')} {text}")
+        del self.events[:-20]
+
+    @staticmethod
+    def _retry(action, attempts: int = 3, pause: float = 1.0) -> tuple[bool, str]:  # type: ignore[no-untyped-def]
+        why = ""
+        for _ in range(attempts):
+            ok, why = action()
+            if ok:
+                return True, why
+            time.sleep(pause)
+        return False, why
+
+    def _abort_takeoff(self) -> None:
+        for i, link in enumerate(self.links):
+            if link.state.armed:
+                link.set_mode("LAND")
+            self.refs[i].streaming = False
+        with self._lock:
+            self.behavior = None
+            self._last_targets = []

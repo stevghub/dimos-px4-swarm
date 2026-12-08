@@ -1,0 +1,25 @@
+{
+  "responses": [
+    {
+      "content": "",
+      "tool_calls": [
+        {"name": "swarm_takeoff", "args": {"altitude": 10, "step": 3}, "id": "call_takeoff_1", "type": "tool_call"}
+      ]
+    },
+    {"content": "All three drones are airborne on their altitude layers.", "tool_calls": []},
+    {
+      "content": "",
+      "tool_calls": [
+        {"name": "swarm_formation", "args": {"shape": "x", "spacing": 6, "heading": 0}, "id": "call_formation_1", "type": "tool_call"}
+      ]
+    },
+    {"content": "The swarm is in the x formation: drone 1 in the centre and two front arms.", "tool_calls": []},
+    {
+      "content": "",
+      "tool_calls": [
+        {"name": "swarm_land", "args": {}, "id": "call_land_1", "type": "tool_call"}
+      ]
+    },
+    {"content": "All drones have landed.", "tool_calls": []}
+  ]
+}

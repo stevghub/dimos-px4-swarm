@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dimos-px4-swarm"
+version = "0.1.0"
+description = "Fly three (or more) PX4 drones as one swarm from DimOS: formations, follow the leader, altitude layers, orbit."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["pymavlink>=2.4.42"]
+# `dimos` is not listed on purpose. The fleet and behaviours need only
+# pymavlink. The DimOS module and blueprints need the DimOS environment you
+# install this into.
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.entry-points."dimos.blueprints"]
+# After installing, `dimos list` shows these as dimos-px4-swarm.<name>.
+swarm-agentic = "dimos_swarm.blueprint:swarm_agentic"
+swarm-skills = "dimos_swarm.blueprint:swarm_skills"
+
+[tool.setuptools.packages.find]
+include = ["dimos_swarm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
