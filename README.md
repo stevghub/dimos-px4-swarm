@@ -92,6 +92,15 @@ tar xzf dimos-px4-swarm.tar.gz -C ~ && cd ~/dimos-px4-swarm      # or git clone
 
 Paths can be overridden with `PX4_DIR` and `DIMOS_VENV`.
 
+## Simulation: the tallest point
+
+The drones in a simulator cannot see buildings, trees or hills, so the swarm knows it is a simulation
+(`DIMOS_SWARM_SIMULATION`, on by default; set it to `0` for real drones) and asks you first. Before the first
+takeoff the agent asks "What is the tallest point in the area, in metres?" and records the answer with
+`swarm_set_tallest_point`. The fleet module then refuses takeoff until it has an answer, and refuses any
+height, altitude layer, level formation or orbit climb within 5 m of that point, naming the height it will accept.
+A height you give is a number you know, not one the swarm can check: it has no map of the obstacles.
+
 ## Run it
 
 One terminal each, in this order.
@@ -103,10 +112,14 @@ One terminal each, in this order.
 python scripts/check_links.py   # 3. optional: confirm the plumbing (close QGC first for this one)
 ```
 
-To start the simulator somewhere real, so that addresses nearby are in range:
+`sim_sih.sh` asks where on the map the drones should start. Paste `latitude, longitude` (in Google Maps,
+right-click a spot and click the numbers to copy them), or press Enter to reuse the last one you chose
+(Zurich the first time). Start it near the addresses you want to fly to, so that they are in range.
+To skip the question, give the place up front (this also sets the height above sea level):
 
 ```bash
 PX4_HOME_LAT=37.78097 PX4_HOME_LON=-122.40688 PX4_HOME_ALT=10 ./scripts/sim_sih.sh
+ASK_START=0 ./scripts/sim_sih.sh        # no question; start at Zurich
 ```
 
 Then pick how to drive it.
@@ -402,6 +415,7 @@ DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json \
 | `DIMOS_SWARM_COUNT` | `3` | Number of drones the fleet module connects to |
 | `DIMOS_SWARM_BASE_PORT` | `14540` | Drone 1's MAVLink UDP port; drone N uses the next ones |
 | `DIMOS_SWARM_MAX_RANGE` | `1000` | Metres from the takeoff area the swarm may go |
+| `DIMOS_SWARM_SIMULATION` | `1` | `1`: a simulator, so the swarm asks for the tallest point in the area before takeoff. `0`: real drones |
 | `DIMOS_SWARM_PLACES_FILE` | `~/.config/dimos-px4-swarm/places.json` | Your own named places |
 | `GOOGLE_MAPS_API_KEY` | unset | Lets place lookups use Google Maps, and fetches the Street View photo (enable the **Street View Static API** on the key's project; it is billed per image) |
 | `DIMOS_SWARM_AGENT_MODEL` | Claude if `ANTHROPIC_API_KEY` is set, else DimOS's default | Agent LLM, e.g. `anthropic:claude-sonnet-5-5`, `gpt-4o` |

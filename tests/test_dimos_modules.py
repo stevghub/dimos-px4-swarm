@@ -34,7 +34,7 @@ ALL_MODULES = [SwarmFleetModule, *BEHAVIOUR_MODULES]
 
 EXPECTED_SKILLS = {
     SwarmFleetModule: {
-        "swarm_connect", "swarm_status", "swarm_wait", "swarm_takeoff", "swarm_move", "swarm_hold", "swarm_return_home", "swarm_land",
+        "swarm_connect", "swarm_status", "swarm_wait", "swarm_set_tallest_point", "swarm_takeoff", "swarm_move", "swarm_hold", "swarm_return_home", "swarm_land",
     },
     FormationModule: {"swarm_formation", "swarm_turn"},
     FollowLeaderModule: {"swarm_follow_leader", "swarm_follow_layout", "swarm_follow_slot"},
@@ -124,7 +124,7 @@ def test_each_module_offers_exactly_its_skills(module):
 
 def test_skill_names_are_unique_across_modules():
     names = [name for module in ALL_MODULES for name in skills_of(module)]
-    assert len(names) == len(set(names)) == 23
+    assert len(names) == len(set(names)) == 24
 
 
 @pytest.mark.parametrize("module", ALL_MODULES)

@@ -48,6 +48,20 @@ from .rerun_view import swarm_rerun_config
 _COUNT = int(os.environ.get("DIMOS_SWARM_COUNT", "3"))
 _BASE_PORT = int(os.environ.get("DIMOS_SWARM_BASE_PORT", "14540"))
 _MAX_RANGE = float(os.environ.get("DIMOS_SWARM_MAX_RANGE", "1000"))
+# This package flies a simulator unless told otherwise. A simulator cannot show the drones what is around
+# them, so the swarm asks the user for the tallest point in the area. On real drones set DIMOS_SWARM_SIMULATION=0.
+_SIMULATION = os.environ.get("DIMOS_SWARM_SIMULATION", "1").strip().lower() not in ("0", "false", "no", "off")
+
+_SIMULATION_RULE = (
+    """- This is a SIMULATION: the drones cannot see buildings, trees or hills. Before the FIRST takeoff, if the
+  user has not already said it, ask ONE short question: "What is the tallest point in the area (building,
+  tree, tower or hill), in metres?" Then call swarm_set_tallest_point with their number (0 if nothing is
+  tall) and take off. Never guess it. The swarm refuses any height within 5 m of that point; when it does,
+  say so and use the height it names. Ask again only if the user changes the place.
+"""
+    if _SIMULATION
+    else ""
+)
 
 SWARM_SYSTEM_PROMPT = f"""\
 You fly a group of {_COUNT} PX4 quadcopters in a simulator as one swarm. Talk naturally
@@ -97,7 +111,7 @@ How the swarm works:
 - swarm_hold stops everything in place. swarm_return_home brings them back and lands.
 
 Rules:
-- Call ONE flight skill at a time and wait for its answer before the next. Skills answer
+{_SIMULATION_RULE}- Call ONE flight skill at a time and wait for its answer before the next. Skills answer
   within a few seconds and the drones carry on flying afterwards.
 - The user types commands while the drones fly and expects each one to happen when asked.
   So after the LAST step of a request, answer at once, saying what is under way. Do not wait
@@ -142,7 +156,7 @@ def _agent_model() -> str | None:
 
 # The seven swarm modules. Only the first one talks to the drones.
 swarm_modules = (
-    SwarmFleetModule.blueprint(count=_COUNT, base_port=_BASE_PORT, max_range=_MAX_RANGE),
+    SwarmFleetModule.blueprint(count=_COUNT, base_port=_BASE_PORT, max_range=_MAX_RANGE, simulation=_SIMULATION),
     FormationModule.blueprint(),
     FollowLeaderModule.blueprint(),
     AltitudeLayersModule.blueprint(),

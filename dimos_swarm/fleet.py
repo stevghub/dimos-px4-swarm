@@ -80,6 +80,7 @@ class Fleet:
         self.origin: tuple[float, float] | None = None   # (lat, lon) of the shared frame
         self.home: list[tuple[float, float]] = [(0.0, 0.0)] * self.count  # each drone's start, north/east
         self.altitudes: list[float] = stacked(10.0, 3.0, self.count)      # altitude layer per drone
+        self.floor_m = 0.0               # lowest height the swarm may use: above the tallest thing around
         self.refs = [Reference() for _ in range(self.count)]
         self.behavior: Behavior | None = None
         self.events: list[str] = []      # things worth telling the user (safety stops, lost links)
@@ -350,7 +351,7 @@ class Fleet:
         with self._lock:
             self._plan_serial += 1
             if not isinstance(behavior, Hold) and altitude_layers.shares_height(self.altitudes):
-                self.altitudes = altitude_layers.spread(self.altitudes)
+                self.altitudes = altitude_layers.spread(self.altitudes, floor=self.floor_m)
                 self._event(
                     "Drones were at one height; moved them to separate heights "
                     f"({', '.join(f'{a:.0f}' for a in self.altitudes)} m) before changing what they do."
@@ -419,7 +420,7 @@ class Fleet:
                 with self._lock:
                     if self._plan_serial != serial:
                         return
-                    self.altitudes = altitude_layers.spread(self.altitudes)
+                    self.altitudes = altitude_layers.spread(self.altitudes, floor=self.floor_m)
                 if not self._wait_plan(serial, self._at_layers, 20.0):
                     return
             with self._lock:

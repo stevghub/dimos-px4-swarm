@@ -250,3 +250,72 @@ def test_setting_one_height_during_an_orbit_says_when_it_is_safe():
     answer = module.fleet_set_altitudes([20.0, 20.0, 20.0])
     assert answer.startswith("Altitude layers set to 20 m, 20 m, 20 m.") and "share one height" in answer
     assert fleet.altitudes == [20.0, 20.0, 20.0]
+
+
+# ---- simulation: the user says how tall the tallest thing around is ----------------------------
+
+def sim_module(simulation=True, tallest=None, count=3):
+    module = fleet_module(count)
+    module.config = SimpleNamespace(simulation=simulation, max_range=1000.0)
+    module._tallest = tallest
+    module.fleet.altitudes = [10.0, 13.0, 16.0]
+    module.fleet.floor_m = 0.0
+    module.fleet.max_speed = 4.0
+    module.fleet.climb_then = lambda layers, behavior: None
+    module.fleet.takeoffs = []
+    module._not_ready = lambda: None
+    module.fleet.takeoff = lambda layers: module.fleet.takeoffs.append(layers) or (True, "All drones at altitude.")
+    module.fleet.status_text = lambda: "status"
+    return module
+
+
+def test_in_a_simulation_takeoff_asks_for_the_tallest_point_first():
+    module = sim_module()
+    answer = module.swarm_takeoff(10.0, 3.0)
+    assert answer.startswith("Refused:") and "tallest point" in answer and "swarm_set_tallest_point" in answer
+    assert module.fleet.takeoffs == []
+
+
+def test_takeoff_goes_ahead_once_the_tallest_point_is_known_and_low_enough_to_clear():
+    module = sim_module()
+    assert "recorded" in module.swarm_set_tallest_point(0.0)
+    assert module.fleet.floor_m == 5.0
+    assert module.swarm_takeoff(10.0, 3.0).startswith("Airborne")
+    assert module.fleet.takeoffs == [[10.0, 13.0, 16.0]]
+
+
+def test_takeoff_below_five_metres_over_the_tallest_point_is_refused_with_the_height_to_use():
+    module = sim_module()
+    module.swarm_set_tallest_point(30.0)
+    answer = module.swarm_takeoff(10.0, 3.0)
+    assert answer.startswith("Refused:") and "35 m" in answer
+    assert module.fleet.takeoffs == []
+    assert module.swarm_takeoff(35.0, 3.0).startswith("Airborne")
+
+
+def test_heights_formations_and_orbit_climbs_keep_clear_of_the_tallest_point():
+    module = sim_module(tallest=40.0)
+    assert module.fleet_set_altitudes([30.0, 33.0, 36.0]).startswith("Refused:")
+    assert module.fleet_formation("vee", 6.0, 0.0, "horizontal", 20.0).startswith("Refused:")
+    assert module.fleet_orbit(0.0, 50.0, 20.0, 1.0, 2.0, True, climb_first=[41.0, 44.0, 47.0]).startswith("Refused:")
+    assert module.fleet.calls == []
+
+
+def test_not_a_simulation_nothing_is_asked_and_nothing_is_limited_until_a_height_is_given():
+    module = sim_module(simulation=False)
+    assert module.swarm_takeoff(10.0, 3.0).startswith("Airborne")
+    module.swarm_set_tallest_point(25.0)
+    assert module.swarm_takeoff(10.0, 3.0).startswith("Refused:")
+
+
+def test_the_tallest_point_must_be_a_sensible_number():
+    module = sim_module()
+    assert module.swarm_set_tallest_point(-1.0).startswith("Refused:")
+    assert module.swarm_set_tallest_point(5000.0).startswith("Refused:")
+    assert module._tallest is None
+
+
+def test_spreading_heights_never_dips_below_the_floor():
+    layers = altitude_layers.spread([40.0, 40.0, 40.0], floor=39.0)
+    assert min(layers) >= 39.0 and altitude_layers.check(layers, 3)[0]
+    assert altitude_layers.spread([40.0, 40.0, 40.0]) == [37.0, 40.0, 43.0]

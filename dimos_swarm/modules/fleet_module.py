@@ -50,6 +50,8 @@ MIN_SPACING_M = 3.0
 MAX_SPACING_M = 50.0
 PLANES = {"vertical": False, "horizontal": True, "stacked": False, "level": True}   # name -> all at one height?
 LEVEL_MIN_SPACING_M = 4.0   # at one height, drones closer than this risk the proximity safety stop
+CLEARANCE_M = 5.0        # the lowest drone stays at least this far above the tallest thing around
+MAX_TALLEST_M = 300.0
 SETTLE_WAIT_S = 3.0      # how long a skill waits for the drones before answering; flying carries on afterwards
 _STATE_HZ = 5.0
 
@@ -60,6 +62,7 @@ class SwarmFleetConfig(ModuleConfig):
     connections: list[str] = []       # explicit MAVLink links; overrides count/base_port
     max_speed: float = 4.0            # m/s, hard limit on how fast any drone is asked to move
     max_range: float = 1000.0         # m, nothing is sent further than this from the origin
+    simulation: bool = True           # a simulator cannot show the drones what is around them, so the user is asked
 
 
 class SwarmFleetModule(Module):
@@ -87,6 +90,7 @@ class SwarmFleetModule(Module):
         self._publishing = False
         self._last_activity = ""
         self._last_event = ""
+        self._tallest: float | None = None   # the user's answer: tallest point in the area, metres
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -112,6 +116,8 @@ class SwarmFleetModule(Module):
         ok, message = fleet.connect()
         self._connect_message = message
         if ok:
+            if getattr(self, "_tallest", None) is not None:
+                fleet.floor_m = self._tallest + CLEARANCE_M
             self.fleet = fleet
             logger.info(f"Swarm: {message}")
         else:
@@ -215,6 +221,34 @@ class SwarmFleetModule(Module):
             return f"Not ready: not connected to the drones. {self._connect_message} Use swarm_connect to retry."
         return None
 
+    def _simulation(self) -> bool:
+        config = getattr(self, "config", None)
+        return bool(getattr(config, "simulation", False))
+
+    def _need_tallest(self) -> str | None:
+        """In a simulation nothing tells the drones what is around them, so the user has to."""
+        if self._simulation() and getattr(self, "_tallest", None) is None:
+            return (
+                "Refused: this is a simulation, so the drones cannot see what is around them. Ask the user: "
+                "\"What is the tallest point in the area (a building, tree, tower or hill), in metres?\" Then call "
+                "swarm_set_tallest_point with their answer (0 if there is nothing tall) and try again."
+            )
+        return None
+
+    def _clearance_problem(self, lowest: float) -> str | None:
+        """Is the lowest height at least CLEARANCE_M above the tallest point the user named?"""
+        tallest = getattr(self, "_tallest", None)
+        if tallest is None:
+            return None
+        need = tallest + CLEARANCE_M
+        if lowest + 1e-6 < need:
+            return (
+                f"Refused: the tallest point in the area is {tallest:g} m, so the lowest drone must stay at least "
+                f"{need:g} m up ({CLEARANCE_M:g} m clear of it), and this asks for {lowest:g} m. "
+                f"Use {need:g} m or more, or tell me if the tallest point is lower."
+            )
+        return None
+
     def _not_flying(self) -> str | None:
         problem = self._not_ready()
         if problem:
@@ -267,6 +301,10 @@ class SwarmFleetModule(Module):
             )
         if altitude and not altitude_layers.MIN_ALTITUDE_M <= altitude <= altitude_layers.MAX_ALTITUDE_M:
             return f"Refused: altitude must be {altitude_layers.MIN_ALTITUDE_M:g} to {altitude_layers.MAX_ALTITUDE_M:g} m."
+        if altitude:
+            low = self._clearance_problem(float(altitude))
+            if low:
+                return low
         level = PLANES[plane]
         if level and spacing < LEVEL_MIN_SPACING_M:
             return (
@@ -400,6 +438,9 @@ class SwarmFleetModule(Module):
         ok, warning = altitude_layers.check(list(altitudes), self.fleet.count)
         if not ok:
             return f"Refused: {warning}"
+        low = self._clearance_problem(min(float(a) for a in altitudes))
+        if low:
+            return low
         blocker = self.fleet.level_blocker([float(a) for a in altitudes])
         if blocker:
             return f"Refused: not now, {blocker}."
@@ -440,6 +481,9 @@ class SwarmFleetModule(Module):
             ok, warning = altitude_layers.check([float(a) for a in climb_first], self.fleet.count)
             if not ok:
                 return f"Refused: {warning}"
+            low = self._clearance_problem(min(float(a) for a in climb_first))
+            if low:
+                return low
             self.fleet.climb_then([float(a) for a in climb_first], orbit)
         else:
             self.fleet.set_behavior(orbit)
@@ -494,6 +538,35 @@ class SwarmFleetModule(Module):
         return f"{note}\n{self.fleet.status_text()}"
 
     @skill
+    def swarm_set_tallest_point(self, height: float = -1.0) -> str:
+        """Record the tallest point in the area (a building, tree, tower or hill), in metres above where the
+        drones start. In a simulation the drones cannot see obstacles, so ASK THE USER for this before the first
+        takeoff; never guess it. The swarm then refuses any height within 5 m of it.
+
+        Args:
+            height: metres above the takeoff ground (0 to 300); 0 if there is nothing taller than the drones' start
+        """
+        height = float(height)
+        if not 0.0 <= height <= MAX_TALLEST_M:
+            return (
+                f"Refused: the tallest point must be between 0 and {MAX_TALLEST_M:g} m. "
+                "Ask the user for the number; do not guess it."
+            )
+        self._tallest = height
+        need = height + CLEARANCE_M
+        if self.fleet is not None:
+            self.fleet.floor_m = need
+        note = ""
+        if self.fleet is not None and self.fleet.flying():
+            low = min(self.fleet.altitudes)
+            if low + 1e-6 < need:
+                note = (
+                    f" Warning: the lowest drone is set to {low:g} m, below that. Raise the heights "
+                    f"with swarm_set_altitudes (at least {need:g} m)."
+                )
+        return f"Tallest point recorded: {height:g} m. The lowest drone must stay at least {need:g} m up.{note}"
+
+    @skill
     def swarm_takeoff(self, altitude: float = 10.0, step: float = 3.0) -> str:
         """Arm all drones and climb. Each drone gets its own altitude layer: drone 1 at
         `altitude`, drone 2 `step` metres higher, drone 3 another `step` higher.
@@ -506,10 +579,16 @@ class SwarmFleetModule(Module):
         if problem:
             return problem
         assert self.fleet is not None
+        asked = self._need_tallest()
+        if asked:
+            return asked
         layers = altitude_layers.stacked(float(altitude), float(step), self.fleet.count)
         ok, warning = altitude_layers.check(layers, self.fleet.count)
         if not ok:
             return f"Refused: {warning}"
+        low = self._clearance_problem(min(layers))
+        if low:
+            return low
         ok, message = self.fleet.takeoff(layers)
         if not ok:
             return f"Takeoff failed: {message}\n{self.fleet.status_text()}"

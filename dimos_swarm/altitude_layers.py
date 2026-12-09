@@ -30,16 +30,16 @@ def shares_height(altitudes: list[float]) -> bool:
     return any(b - a < LEVEL_WITHIN_M for a, b in zip(ordered, ordered[1:]))
 
 
-def spread(altitudes: list[float], step: float = 3.0) -> list[float]:
+def spread(altitudes: list[float], step: float = 3.0, floor: float = 0.0) -> list[float]:
     """Separate layers around the same average height: the way out of "all at one height".
 
     The drones keep their order (the lowest stays lowest) so nobody has to cross
-    another's height to get there.
+    another's height to get there. `floor` is the lowest height allowed (above the tallest thing around).
     """
     count = len(altitudes)
     mean = sum(altitudes) / count
     order = sorted(range(count), key=lambda i: (altitudes[i], i))
-    base = max(MIN_ALTITUDE_M + 1.0, mean - step * (count - 1) / 2)
+    base = max(MIN_ALTITUDE_M + 1.0, floor, mean - step * (count - 1) / 2)
     layers = [0.0] * count
     for rank, i in enumerate(order):
         layers[i] = base + step * rank
