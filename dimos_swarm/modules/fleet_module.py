@@ -210,6 +210,7 @@ class SwarmFleetModule(Module):
             text=fleet.status_text(),
             gps_text=fleet.gps_text(),
             max_range=self.config.max_range,
+            tallest=self._tallest,
         )
 
     # ---- helpers ---------------------------------------------------------------
@@ -329,7 +330,7 @@ class SwarmFleetModule(Module):
         if not isinstance(self.fleet.behavior, Formation):
             return "Refused: not in a formation. Use swarm_formation first."
         self.fleet.behavior.turn_to(float(heading))
-        return f"Formation turning to face {heading % 360:.0f}."
+        return f"Formation swinging round to face {heading % 360:.0f}, as one rigid shape."
 
     @rpc
     def fleet_move_by(self, north: float, east: float) -> str:
@@ -379,6 +380,11 @@ class SwarmFleetModule(Module):
             return f"Refused: gap must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
         if layout not in LAYOUTS:
             return f"Refused: unknown layout '{layout}'. Choose from: {', '.join(LAYOUTS)}."
+        if int(leader) - 1 in self.fleet.dropped:
+            return (
+                f"Refused: drone {int(leader)} is not under swarm control "
+                f"({self.fleet.dropped[int(leader) - 1]}), so it cannot lead. Choose another leader."
+            )
         try:
             behavior = FollowLeader(int(leader) - 1, float(gap), layout=layout)
             self.fleet.set_behavior(behavior)
@@ -591,7 +597,8 @@ class SwarmFleetModule(Module):
             return low
         ok, message = self.fleet.takeoff(layers)
         if not ok:
-            return f"Takeoff failed: {message}\n{self.fleet.status_text()}"
+            lead = "Takeoff incomplete" if self.fleet.flying() else "Takeoff failed"
+            return f"{lead}: {message}\n{self.fleet.status_text()}"
         lead = "Airborne." + (f" {warning}" if warning else "")
         return f"{lead}\n{self.fleet.status_text()}"
 

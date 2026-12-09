@@ -22,6 +22,9 @@ class FakeFleet:
         self.links = [SimpleNamespace(state=SimpleNamespace(heading=0.0)) for _ in positions]
         self.home = [tuple(p) for p in positions]
 
+    def active(self) -> list[int]:
+        return list(range(self.count))
+
     def position(self, i: int) -> tuple[float, float, float]:
         return self.positions[i][0], self.positions[i][1], self.altitudes[i]
 

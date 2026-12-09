@@ -6,6 +6,12 @@ as (forward, right) in metres for a formation facing `heading`. To move the
 formation you move the centre; to turn it you change the heading. Every slot
 follows, so the shape stays rigid.
 
+Turning is rigid too. A new heading is not jumped to: the heading swings round
+to it at a steady rate, so every drone sweeps an arc about the centre and the
+distances between the drones never change. (Jumping would send each drone in a
+straight line to its new slot, and on a half turn those lines all cross in the
+middle. At one height that is a collision course.)
+
 Shapes (all work for any number of drones):
   line     side by side, perpendicular to the heading
   column   nose to tail along the heading, drone 1 in front
@@ -30,6 +36,7 @@ if TYPE_CHECKING:
 SHAPES = ("line", "column", "vee", "echelon", "ring", "x")
 
 _DIAGONAL = math.sqrt(0.5)  # 45 degrees: equal parts forward and sideways
+MAX_TURN_RATE_DPS = 30.0    # the fastest a formation swings round, however small it is
 
 
 def shape_slots(shape: str, count: int, spacing: float) -> list[tuple[float, float]]:
@@ -81,10 +88,13 @@ class Formation(Behavior):
     ) -> None:
         self.shape = shape
         self.spacing = spacing
-        self.heading = heading % 360.0
+        self.heading = heading % 360.0          # the way the formation faces now
+        self.heading_goal = self.heading        # the way it has been asked to face
         self.speed = speed
         self.accel = 1.0                # m/s^2, how gently the whole formation starts and stops
         self._center_speed = 0.0
+        self._turn_rate = 0.0           # deg/s, how fast the heading is swinging right now
+        self._reach = 0.0               # m, the furthest slot from the centre
         self._given_center = center
         self.center = (0.0, 0.0)        # where the formation centre is now
         self.center_goal = (0.0, 0.0)   # where it has been asked to go
@@ -92,13 +102,15 @@ class Formation(Behavior):
 
     def start(self, fleet: Fleet) -> None:
         self._slots = shape_slots(self.shape, fleet.count, self.spacing)
+        self._reach = max((math.hypot(f, r) for f, r in self._slots), default=0.0)
         if self._given_center is not None:
             self.center = self._given_center
         else:
-            # Form up around wherever the fleet already is.
+            # Form up around wherever the drones being flown already are.
+            flown = fleet.active()
             self.center = (
-                sum(ref.north for ref in fleet.refs) / fleet.count,
-                sum(ref.east for ref in fleet.refs) / fleet.count,
+                sum(fleet.refs[i].north for i in flown) / len(flown),
+                sum(fleet.refs[i].east for i in flown) / len(flown),
             )
         self.center_goal = self.center
 
@@ -111,7 +123,26 @@ class Formation(Behavior):
         self.center_goal = (north, east)
 
     def turn_to(self, heading: float) -> None:
-        self.heading = heading % 360.0
+        """Ask the formation to face `heading`. It swings round the shorter way, as a rigid shape."""
+        self.heading_goal = heading % 360.0
+
+    def _swing(self, dt: float) -> float:
+        """Move the heading toward its goal. Returns the turn rate in rad/s, clockwise positive."""
+        left = geo.wrap_180(self.heading_goal - self.heading)
+        if dt <= 0.0 or abs(left) < 1e-9:
+            self._turn_rate = 0.0
+            return 0.0
+        # The outermost drone sets the pace: it may use what is left of the formation's speed
+        # after the centre's own travel, and it speeds up and slows down as gently as the centre does.
+        reach = max(self._reach, 0.5)
+        tip_speed = max(self.speed - self._center_speed, 0.5)
+        rate_limit = min(MAX_TURN_RATE_DPS, math.degrees(tip_speed / reach))
+        rate_accel = math.degrees(self.accel / reach)
+        rate = min(rate_limit, math.sqrt(2.0 * rate_accel * abs(left)), self._turn_rate + rate_accel * dt)
+        step = math.copysign(min(abs(left), rate * dt), left)
+        self.heading = (self.heading + step) % 360.0
+        self._turn_rate = abs(step) / dt
+        return math.radians(step / dt)
 
     def targets(self, fleet: Fleet, dt: float) -> list[Target]:
         # Walk the centre toward its goal at the formation speed. Every slot is
@@ -126,6 +157,7 @@ class Formation(Behavior):
             self.center = (self.center[0] + d_north / dist * step, self.center[1] + d_east / dist * step)
             vel_north, vel_east = d_north / dist * step / dt, d_east / dist * step / dt
         self._center_speed = step / dt if dt > 0 else 0.0
+        turn = self._swing(dt)
         out = []
         for i, (forward, right) in enumerate(self._slots):
             off_north, off_east = geo.rotate_to_north_east(forward, right, self.heading)
@@ -135,17 +167,22 @@ class Formation(Behavior):
                     self.center[1] + off_east,
                     fleet.altitudes[i],
                     self.heading,
-                    vel_north,      # every slot moves with the centre
-                    vel_east,
+                    # Every slot moves with the centre, and while the formation swings round it
+                    # also moves at right angles to its own offset from the centre.
+                    vel_north - turn * off_east,
+                    vel_east + turn * off_north,
                 )
             )
         return out
 
     def at_rest(self) -> bool:
-        return math.hypot(self.center_goal[0] - self.center[0], self.center_goal[1] - self.center[1]) < 0.05
+        arrived = math.hypot(self.center_goal[0] - self.center[0], self.center_goal[1] - self.center[1]) < 0.05
+        return arrived and abs(geo.wrap_180(self.heading_goal - self.heading)) < 0.05
 
     def describe(self) -> str:
         return (
-            f"formation '{self.shape}', {self.spacing:g} m spacing, heading {self.heading:.0f}, "
+            f"formation '{self.shape}', {self.spacing:g} m spacing, heading {self.heading:.0f}"
+            + (f" (turning to {self.heading_goal:.0f})" if abs(geo.wrap_180(self.heading_goal - self.heading)) >= 0.05 else "")
+            + ", "
             f"centre {self.center[0]:+.1f} m north {self.center[1]:+.1f} m east"
         )

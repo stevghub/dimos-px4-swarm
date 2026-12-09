@@ -212,3 +212,35 @@ def test_description_reads_like_a_sentence():
     text = places.find_place("Coit Tower", book={}, google_key="", fetch=net).describe()
     assert text.startswith("Coit Tower (OpenStreetMap) at 37.8024200, -122.4058400")
     assert "about 30 m across" in text or "about 29 m across" in text or "about 31 m across" in text
+
+
+# ---- found by review ---------------------------------------------------------------------------
+
+def test_two_bare_whole_numbers_are_not_taken_for_a_coordinate():
+    """ "12 34" used to parse as latitude 12, longitude 34: a house number is far more likely."""
+    assert places.parse_coordinates("12 34") is None
+    assert places.parse_coordinates("1 2") is None
+    assert places.parse_coordinates("12, 34") is not None            # a comma says "coordinate"
+    assert places.parse_coordinates("47.3980 8.5460") is not None    # so does a decimal point
+    assert places.parse_coordinates("-33.8568, 151.2153") is not None
+
+
+def test_openstreetmap_requests_are_a_second_apart_even_inside_one_lookup(monkeypatch):
+    """A building lookup is two requests (search, then the building); they used to go out back to back."""
+    clock = {"now": 100.0}
+    sent = []
+
+    def fake_fetch(request):
+        sent.append((clock["now"], "reverse" if "reverse" in request.full_url else "search"))
+        if "reverse" in request.full_url:
+            return b'{"category":"building","extratags":{"height":"20"},"geojson":{}}'
+        return b'[{"lat":"47.4","lon":"8.5","display_name":"Tower, X","name":"Tower"}]'
+
+    monkeypatch.setattr(places, "_fetch", fake_fetch)
+    monkeypatch.setattr(places, "_osm_last_request", 0.0)
+    monkeypatch.setattr(places.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(places.time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds))
+    found = places.find_place("Tower", book={}, google_key="", building=True)
+    assert found.height_m == 20.0
+    assert [kind for _, kind in sent] == ["search", "reverse"]
+    assert sent[1][0] - sent[0][0] >= places.OSM_MIN_INTERVAL_S

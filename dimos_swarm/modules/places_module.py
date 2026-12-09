@@ -24,8 +24,8 @@ place-book names alone.
 """
 from __future__ import annotations
 
+import os
 import threading
-import time
 from typing import Any
 
 from dimos.agents.annotation import skill
@@ -36,14 +36,11 @@ from dimos.mapping.models import LatLon
 from dimos.msgs.sensor_msgs.Image import Image
 from reactivex.disposable import Disposable
 
-import os
-
 from .. import altitude_layers, geo, places, streetview
 from ..spec import refused
 from .base import SwarmSkillModule, logger
 
 ROOF_CLEARANCE_M = 10.0   # the lowest drone flies at least this far above a known roof
-_MIN_SECONDS_BETWEEN_LOOKUPS = 1.0   # OpenStreetMap's usage policy asks for at most one request a second
 
 
 class PlacesConfig(ModuleConfig):
@@ -61,8 +58,7 @@ class PlacesModule(SwarmSkillModule):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._location: LatLon | None = None
-        self._lookup_lock = threading.Lock()
-        self._last_lookup = 0.0
+        self._lookup_lock = threading.Lock()   # one lookup at a time; places.py spaces out the map requests
 
     @rpc
     def start(self) -> None:
@@ -91,15 +87,10 @@ class PlacesModule(SwarmSkillModule):
         except Exception as exc:
             return f"Refused: the place book could not be read ({exc})."
         with self._lookup_lock:
-            wait = _MIN_SECONDS_BETWEEN_LOOKUPS - (time.monotonic() - self._last_lookup)
-            if wait > 0:
-                time.sleep(wait)
             try:
                 return places.find_place(place, near=near, book=book, building=building)
             except places.PlaceLookupError as exc:
                 return f"Refused: {exc}"
-            finally:
-                self._last_lookup = time.monotonic()
 
     def _describe(self, found: places.Place, state) -> tuple[str, float, float]:  # type: ignore[no-untyped-def]
         """A sentence about the place, and where it is in the swarm's own metres."""
@@ -214,8 +205,8 @@ class PlacesModule(SwarmSkillModule):
         given), then they spread evenly round the circle, each at its own altitude layer with
         every nose pointed at it. A Street View photo of the address is shown in the viewer.
 
-        If the answer says HEIGHT UNKNOWN, the map has no roof height for this building: ask
-        the user how tall it is, then call this again with `height`.
+        If the answer says HEIGHT UNKNOWN, the map has no roof height for this building and
+        the circle was NOT started: ask the user how tall it is, then call this again with `height`.
 
         Args:
             place: an address, a place name, or "latitude, longitude"
@@ -246,27 +237,34 @@ class PlacesModule(SwarmSkillModule):
                 chosen = 25.0
                 sentence += " Its size is not known, so the default 25 m radius is used."
 
-        # Fly above the roof. The climb happens BEFORE the circle starts, because the first
-        # leg of the circle may pass over the building.
+        # Fly above the roof. The climb happens BEFORE the circle starts: the drones reach the
+        # circle from outside it, but the walls are only metres inside, so height is the margin.
         layers = list(state.altitudes)
         raised: list[float] | None = None
+        if found.height_m is None and state.tallest is not None:
+            # The user has said nothing in the area is taller than this, so the roof is not either.
+            found.height_m, found.height_source = float(state.tallest), "the tallest point you gave for the area"
+            sentence += f" The map has no roof height here, so the tallest point you gave ({state.tallest:g} m) is used."
         if found.height_m is None:
-            sentence += (
-                f" HEIGHT UNKNOWN: the map has no roof height here. The altitude layers are "
-                f"{min(layers):g} to {max(layers):g} m; make sure they clear the roof."
+            # Nothing says how tall it is. Flying to the circle at the present heights could meet the
+            # building, so nothing is flown until a person has said how tall it is.
+            return (
+                f"{sentence} HEIGHT UNKNOWN: the map has no roof height for this building, so the circle was "
+                f"NOT started and the drones have not moved. The altitude layers are {min(layers):g} to "
+                f"{max(layers):g} m. Ask the user how tall the building is, then call swarm_orbit_place again "
+                "with height set to their answer."
             )
+        needed = found.height_m + ROOF_CLEARANCE_M
+        if layers and min(layers) < needed:
+            raised = [a + (needed - min(layers)) for a in layers]
+            if max(raised) > altitude_layers.MAX_ALTITUDE_M:
+                return (
+                    f"{sentence} Refused: clearing a {found.height_m:.0f} m roof needs layers up to "
+                    f"{max(raised):.0f} m, above the {altitude_layers.MAX_ALTITUDE_M:g} m limit."
+                )
+            sentence += f" Climbing to {min(raised):g}-{max(raised):g} m first, to clear the roof; the circle starts once they are there."
         else:
-            needed = found.height_m + ROOF_CLEARANCE_M
-            if layers and min(layers) < needed:
-                raised = [a + (needed - min(layers)) for a in layers]
-                if max(raised) > altitude_layers.MAX_ALTITUDE_M:
-                    return (
-                        f"{sentence} Refused: clearing a {found.height_m:.0f} m roof needs layers up to "
-                        f"{max(raised):.0f} m, above the {altitude_layers.MAX_ALTITUDE_M:g} m limit."
-                    )
-                sentence += f" Climbing to {min(raised):g}-{max(raised):g} m first, to clear the roof; the circle starts once they are there."
-            else:
-                sentence += f" The layers ({min(layers):g}+ m) already clear the roof."
+            sentence += f" The layers ({min(layers):g}+ m) already clear the roof."
 
         sentence += " " + self._show_street_view(found)
         answer = self._fleet.fleet_orbit(north, east, chosen, float(laps), float(speed), bool(clockwise), raised)

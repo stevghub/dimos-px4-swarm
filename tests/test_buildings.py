@@ -202,10 +202,10 @@ class StubFleet:
         return f"Circling at {radius:g} m."
 
 
-def make_module(place, layers=(10.0, 13.0, 16.0), flying=True, settled=True):
+def make_module(place, layers=(10.0, 13.0, 16.0), flying=True, settled=True, tallest=None):
     module = object.__new__(PlacesModule)
     state = SimpleNamespace(origin=ORIGIN, center=ORIGIN, flying=flying, settled=settled, altitudes=list(layers),
-                            text="state text", max_range=1000.0)
+                            text="state text", max_range=1000.0, tallest=tallest)
     module._fleet = StubFleet()
     module._latest = lambda: state
     module._find = lambda text, building=False: place
@@ -236,11 +236,21 @@ def test_layers_that_already_clear_the_roof_are_left_alone():
     assert "already clear the roof" in answer
 
 
-def test_an_unknown_height_is_flagged_and_the_layers_are_not_guessed_at():
+def test_an_unknown_height_stops_the_circle_until_a_person_gives_one():
+    """It used to say HEIGHT UNKNOWN and start the circle anyway, at whatever heights the drones had."""
     module = make_module(tower(None))
     answer = module.swarm_orbit_place("Tower")
-    assert "HEIGHT UNKNOWN" in answer
-    assert module._fleet.calls == [("orbit", 42, None)]
+    assert "HEIGHT UNKNOWN" in answer and "NOT started" in answer
+    assert module._fleet.calls == []                       # nothing was flown
+    module.swarm_orbit_place("Tower", height=25.0)        # the user answers; now it goes, above the roof
+    assert module._fleet.calls == [("orbit", 42, [35.0, 38.0, 41.0])]
+
+
+def test_an_unknown_height_uses_the_tallest_point_the_user_gave_for_the_area():
+    module = make_module(tower(None), layers=(25.0, 28.0, 31.0), tallest=20.0)
+    answer = module.swarm_orbit_place("Tower")
+    assert "HEIGHT UNKNOWN" not in answer and "tallest point you gave (20 m)" in answer
+    assert module._fleet.calls == [("orbit", 42, [30.0, 33.0, 36.0])]    # 20 m + 10 m clear
 
 
 def test_a_height_from_the_user_beats_the_map():

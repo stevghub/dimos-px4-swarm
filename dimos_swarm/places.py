@@ -24,6 +24,8 @@ import json
 import math
 import os
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -35,6 +37,30 @@ GOOGLE_URL = "https://places.googleapis.com/v1/places:searchText"
 OSM_URL = "https://nominatim.openstreetmap.org/search"
 DEFAULT_PLACE_BOOK = "~/.config/dimos-px4-swarm/places.json"
 _TIMEOUT_S = 10
+OSM_MIN_INTERVAL_S = 1.0   # OpenStreetMap's usage policy: at most one request a second
+
+_osm_lock = threading.Lock()
+_osm_last_request = 0.0
+
+
+def _osm_fetch(request: urllib.request.Request, fetch=None) -> bytes:  # type: ignore[no-untyped-def]
+    """Send one request to OpenStreetMap, never sooner than a second after the one before.
+
+    Every OpenStreetMap request in this file goes through here, so a lookup that needs
+    two of them (the search, then the building at that point) is spaced out as well.
+    A stand-in `fetch` (tests) is not the real service and is not slowed down.
+    """
+    global _osm_last_request
+    if fetch is not None:
+        return fetch(request)
+    with _osm_lock:
+        wait = OSM_MIN_INTERVAL_S - (time.monotonic() - _osm_last_request)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return _fetch(request)
+        finally:
+            _osm_last_request = time.monotonic()
 
 # A "place" wider than this is a district or a city, not something to circle.
 _MAX_BUILDING_SIZE_M = 400.0
@@ -78,11 +104,18 @@ class PlaceLookupError(Exception):
 
 
 def parse_coordinates(text: str) -> Place | None:
-    """ "47.3980, 8.5460" -> a Place. Anything else -> None."""
-    match = re.match(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$", text)
+    """ "47.3980, 8.5460" -> a Place. Anything else -> None.
+
+    Two bare whole numbers with only a space between them ("12 34") are not taken for a
+    coordinate: that is far more likely a house number or part of a name. A comma, or a
+    decimal point in either number, is what marks a coordinate.
+    """
+    match = re.match(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*([, ])\s*(-?\d{1,3}(?:\.\d+)?)\s*$", text)
     if not match:
         return None
-    lat, lon = float(match.group(1)), float(match.group(2))
+    if "," not in text and "." not in text:
+        return None
+    lat, lon = float(match.group(1)), float(match.group(3))
     if not geo.valid_lat_lon(lat, lon):
         return None
     return Place(geo.format_lat_lon(lat, lon), lat, lon, "coordinates")
@@ -191,7 +224,7 @@ def from_osm(query: str, near: tuple[float, float] | None = None, fetch=None) ->
     request = urllib.request.Request(
         OSM_URL + "?" + urllib.parse.urlencode(params), headers={"User-Agent": USER_AGENT}
     )
-    results = json.loads((fetch or _fetch)(request))
+    results = json.loads(_osm_fetch(request, fetch))
     if not results:
         return None
     first = results[0]
@@ -256,7 +289,7 @@ def building_at(lat: float, lon: float, fetch=None) -> dict | None:
     request = urllib.request.Request(
         OSM_REVERSE_URL + "?" + urllib.parse.urlencode(params), headers={"User-Agent": USER_AGENT}
     )
-    result = json.loads((fetch or _fetch)(request))
+    result = json.loads(_osm_fetch(request, fetch))
     if not isinstance(result, dict) or "error" in result or result.get("category") in _NOT_A_BUILDING:
         return None
     extra = result.get("extratags") or {}

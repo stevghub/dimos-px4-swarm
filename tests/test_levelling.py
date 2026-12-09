@@ -319,3 +319,32 @@ def test_spreading_heights_never_dips_below_the_floor():
     layers = altitude_layers.spread([40.0, 40.0, 40.0], floor=39.0)
     assert min(layers) >= 39.0 and altitude_layers.check(layers, 3)[0]
     assert altitude_layers.spread([40.0, 40.0, 40.0]) == [37.0, 40.0, 43.0]
+
+
+# ---- found by review: what the fleet module says ------------------------------------------------
+
+def test_a_drone_that_dropped_out_cannot_be_made_the_leader():
+    module = fleet_module()
+    module.fleet.dropped = {1: "left OFFBOARD mode (now RTL)"}
+    module.fleet.set_behavior = lambda behavior: module.fleet.calls.append(behavior)
+    answer = module.fleet_follow(2, 6.0, "column")
+    assert answer.startswith("Refused:") and "not under swarm control" in answer
+    assert module.fleet.calls == []
+    assert "Drone 1 is leading" in module.fleet_follow(1, 6.0, "column")
+
+
+def test_a_takeoff_that_left_the_drones_airborne_is_not_called_failed():
+    module = sim_module(tallest=0.0)
+    module.fleet.flying = lambda: True
+    module.fleet.takeoff = lambda layers: (False, "Not every drone reached its altitude in time. The drones are AIRBORNE.")
+    assert module.swarm_takeoff(10.0, 3.0).startswith("Takeoff incomplete:")
+    module.fleet.flying = lambda: False
+    module.fleet.takeoff = lambda layers: (False, "drone 1: arming denied.")
+    assert module.swarm_takeoff(10.0, 3.0).startswith("Takeoff failed:")
+
+
+def test_the_tallest_point_travels_with_the_swarm_state():
+    from dimos_swarm.messages import SwarmState
+
+    assert SwarmState(stamp=0.0, connected=True, flying=True, settled=True, behavior="hold").tallest is None
+    assert SwarmState(stamp=0.0, connected=True, flying=True, settled=True, behavior="hold", tallest=30.0).tallest == 30.0

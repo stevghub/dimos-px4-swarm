@@ -10,6 +10,10 @@ All socket traffic happens in ONE thread: the fleet's control loop calls
 script) never touch the socket. They put a command in a queue with `command()`
 and wait; the loop sends it and hands back PX4's acknowledgement. That keeps
 pymavlink, which is not thread-safe, out of trouble.
+
+PX4's acknowledgement names the command it answers and nothing else, so two
+commands of the same kind in the air at once could not be told apart. `command()`
+therefore lets one caller at a time wait on a link; a second caller queues behind it.
 """
 from __future__ import annotations
 
@@ -89,6 +93,10 @@ class DroneState:
         return f"main={self.main_mode},sub={self.sub_mode}"
 
     @property
+    def in_offboard(self) -> bool:
+        return self.main_mode == PX4_MAIN_OFFBOARD
+
+    @property
     def gps_fix_name(self) -> str:
         return GPS_FIX_NAMES.get(self.gps_fix, "unknown") if self.gps_fix >= 0 else "not reported"
 
@@ -107,6 +115,7 @@ class _PendingCommand:
     params: tuple[float, ...]
     done: threading.Event = field(default_factory=threading.Event)
     result: int | None = None
+    wait: bool = True        # False: a request nobody waits on; its acknowledgement is ignored
 
 
 class Px4Link:
@@ -121,8 +130,10 @@ class Px4Link:
         self._mav: mavutil.mavfile | None = None
         self._outbox: queue.Queue[_PendingCommand] = queue.Queue()
         self._waiting: dict[int, _PendingCommand] = {}
+        self._command_lock = threading.Lock()   # one caller at a time waits for an answer on this link
         self._last_heartbeat_sent = 0.0
         self.last_status_text = ""
+        self.last_status_time = 0.0             # time.monotonic() when that text arrived
 
     # ---- connecting -------------------------------------------------------
 
@@ -189,6 +200,7 @@ class Px4Link:
                 self.state.battery_pct = int(msg.battery_remaining)
             elif kind == "STATUSTEXT":
                 self.last_status_text = str(msg.text)
+                self.last_status_time = time.monotonic()
             elif kind == "COMMAND_ACK":
                 pending = self._waiting.get(msg.command)
                 # "in progress" is not a final answer; keep waiting for the real one.
@@ -203,7 +215,8 @@ class Px4Link:
                 pending = self._outbox.get_nowait()
             except queue.Empty:
                 break
-            self._waiting[pending.command] = pending
+            if pending.wait:
+                self._waiting[pending.command] = pending
             p = pending.params + (0.0,) * (7 - len(pending.params))
             self._mav.mav.command_long_send(self.target_system, self.target_component, pending.command, 0, *p[:7])
 
@@ -262,12 +275,20 @@ class Px4Link:
     def command(self, command: int, *params: float, timeout: float = 3.0) -> tuple[bool, str]:
         """Queue a MAVLink command and wait for PX4's answer. Returns (accepted, reason)."""
         pending = _PendingCommand(command, tuple(float(p) for p in params))
-        self._outbox.put(pending)
-        if not pending.done.wait(timeout):
-            self._waiting.pop(command, None)
-            return False, "no answer from PX4"
+        with self._command_lock:
+            self._outbox.put(pending)
+            if not pending.done.wait(timeout):
+                if self._waiting.get(command) is pending:
+                    del self._waiting[command]
+                return False, "no answer from PX4"
         accepted = pending.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
         return accepted, _ACK_NAMES.get(pending.result, f"result {pending.result}")
+
+    def recent_status_text(self, within_s: float = 5.0) -> str:
+        """PX4's latest status message, if it is recent enough to be about what was just asked."""
+        if self.last_status_text and time.monotonic() - self.last_status_time <= within_s:
+            return self.last_status_text
+        return ""
 
     def set_mode(self, mode: str, timeout: float = 4.0) -> tuple[bool, str]:
         """Ask for a flight mode and confirm it from PX4's own heartbeat."""
@@ -291,7 +312,8 @@ class Px4Link:
     def arm(self) -> tuple[bool, str]:
         ok, why = self.command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
         if not ok:
-            hint = f" ({self.last_status_text})" if self.last_status_text else ""
+            said = self.recent_status_text()
+            hint = f" ({said})" if said else ""
             return False, f"arming {why}{hint}"
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -304,7 +326,9 @@ class Px4Link:
         """PX4 does not always stream HOME_POSITION on the offboard link; ask once."""
         self._outbox.put(
             _PendingCommand(
-                mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, (float(mavutil.mavlink.MAVLINK_MSG_ID_HOME_POSITION),)
+                mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE,
+                (float(mavutil.mavlink.MAVLINK_MSG_ID_HOME_POSITION),),
+                wait=False,
             )
         )
 
@@ -312,7 +336,7 @@ class Px4Link:
         """Ask PX4 to send a message regularly on this link (it does not send everything by default)."""
         self._outbox.put(
             _PendingCommand(
-                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, (float(message_id), 1_000_000.0 / hz)
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, (float(message_id), 1_000_000.0 / hz), wait=False
             )
         )
 

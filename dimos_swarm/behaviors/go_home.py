@@ -32,10 +32,11 @@ class GoHome(Behavior):
         # Being close is not enough: a drone coming in fast passes over its home
         # point on the way to overshooting it. (Flight testing caught exactly that:
         # the old check said "home" while the drones were still doing 3 m/s.)
+        # Only the drones the fleet is flying count: one that dropped out is not coming.
         here = all(
-            geo.distance(*fleet.position(i)[:2], t.north, t.east) <= _ARRIVED_WITHIN_M
+            geo.distance(*fleet.position(i)[:2], out[i].north, out[i].east) <= _ARRIVED_WITHIN_M
             and math.hypot(*fleet.velocity(i)) <= _ARRIVED_BELOW_SPEED
-            for i, t in enumerate(out)
+            for i in fleet.active()
         )
         self._good_for = self._good_for + dt if here else 0.0
         if self._good_for >= _ARRIVED_FOR_S:

@@ -7,8 +7,9 @@
 #
 #   ./scripts/sim_sih.sh                three quadcopters, 3 m apart
 #   COUNT=5 ./scripts/sim_sih.sh        a different number (1-10)
-#   SPACING=5 ./scripts/sim_sih.sh      metres between start points (east-west)
-# Ctrl+C stops every instance.
+#   SPACING=5 ./scripts/sim_sih.sh      metres between start points (east-west); 2.5 works too
+# Ctrl+C stops every instance this script started. Other simulators on the machine are left
+# alone (STOP_OTHER_SIMS=1 stops those too).
 #
 # It asks for a start point (latitude, longitude) first. To skip the question:
 #   PX4_HOME_LAT=37.78097 PX4_HOME_LON=-122.40688 ./scripts/sim_sih.sh     or     ASK_START=0 ./scripts/sim_sih.sh
@@ -32,6 +33,10 @@ PX4_REL_BIN="./build/px4_sitl_default/bin/px4"
 [ -d "$PX4_DIR" ] || { echo "PX4 not found at $PX4_DIR (set PX4_DIR)." >&2; exit 1; }
 case "$COUNT" in ''|*[!0-9]*) echo "COUNT must be a whole number." >&2; exit 1 ;; esac
 [ "$COUNT" -ge 1 ] && [ "$COUNT" -le 10 ] || { echo "COUNT must be between 1 and 10." >&2; exit 1; }
+mkdir -p "$LOG_DIR"
+# shellcheck source=scripts/_sim_common.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_sim_common.sh"
+is_number "$SPACING" || { echo "SPACING must be a number of metres, such as 3 or 2.5." >&2; exit 1; }
 
 # Ask where on the map the drones should start. Skipped when PX4_HOME_LAT/LON are already set
 # (a script or the README's example), when there is no keyboard, or with ASK_START=0.
@@ -71,28 +76,18 @@ if [ -z "${PX4_HOME_LAT:-}${PX4_HOME_LON:-}" ] && [ "${ASK_START:-1}" != "0" ] &
   choose_start
 fi
 
-stop_all() {
-  pkill -9 -f 'bin/px4 -i' 2>/dev/null || true
-}
-
-if pgrep -f 'bin/px4 -i' >/dev/null 2>&1; then
-  echo "[swarm] clearing PX4 instances left from a previous run ..."
-  stop_all
-  sleep 1
-fi
+clear_previous
 
 cd "$PX4_DIR"
 if [ ! -x "$PX4_REL_BIN" ]; then
   echo "[swarm] building PX4 SITL (slow the first time) ..."
   make px4_sitl
 fi
-mkdir -p "$LOG_DIR"
-
 on_exit() {
   echo
-  echo "[swarm] stopping all instances ..."
+  echo "[swarm] stopping the instances this script started ..."
   exec 2>/dev/null
-  stop_all
+  stop_started
   wait || true
 }
 trap on_exit EXIT
@@ -103,13 +98,14 @@ for ((i = 0; i < COUNT; i++)); do
   : >"$log"
   # Shift each drone's start point east by SPACING metres (one degree of
   # longitude is about 111,320 m x cos(latitude)).
-  lon="$(awk -v lon="$HOME_LON" -v lat="$HOME_LAT" -v m="$((i * SPACING))" \
+  east="$(times "$i" "$SPACING")"
+  lon="$(awk -v lon="$HOME_LON" -v lat="$HOME_LAT" -v m="$east" \
     'BEGIN { printf "%.7f", lon + m / (111320 * cos(lat * 3.14159265 / 180)) }')"
-  echo "[swarm] starting drone $((i + 1)) (instance $i), $((i * SPACING)) m east of drone 1 ..."
+  echo "[swarm] starting drone $((i + 1)) (instance $i), $east m east of drone 1 ..."
   PX4_SYS_AUTOSTART=10040 PX4_SIM_MODEL=sihsim_quadx \
   PX4_HOME_LAT="$HOME_LAT" PX4_HOME_LON="$lon" PX4_HOME_ALT="$HOME_ALT" \
-    "$PX4_REL_BIN" -i "$i" -d >"$log" 2>&1 </dev/null &
-  pid=$!
+    start_instance "$log" "$PX4_REL_BIN" -i "$i" -d
+  pid="$INSTANCE_PID"
   waited=0
   until grep -q 'Startup script returned successfully' "$log" 2>/dev/null; do
     if ! kill -0 "$pid" 2>/dev/null || [ "$waited" -ge "$READY_TIMEOUT" ]; then

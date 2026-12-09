@@ -132,6 +132,10 @@ def test_turning_a_column_east_puts_drone_1_furthest_east(three_on_a_line):
     formation.start(three_on_a_line)
     formation.turn_to(90.0)
     targets = formation.targets(three_on_a_line, 0.05)
+    assert 0.0 < targets[0].yaw < 5.0            # it swings round; it does not jump
+    for _ in range(400):                          # 20 s: more than the turn takes
+        targets = formation.targets(three_on_a_line, 0.05)
+    assert formation.at_rest()
     assert targets[0].east > targets[1].east > targets[2].east
     assert all(t.yaw == pytest.approx(90.0) for t in targets)
 
@@ -331,7 +335,8 @@ def test_orbit_waits_for_everyone_then_turns_and_stops_after_its_laps():
     fleet = FakeFleet([(0.0, 0.0), (0.0, 3.0), (0.0, 6.0)])
     orbit = Orbit(center=(50.0, 0.0), radius=20.0, speed=2.0, laps=1.0)
     orbit.start(fleet)
-    start = orbit.targets(fleet, 0.05)
+    start = orbit.start_points(fleet)
+    orbit.targets(fleet, 0.05)
     assert orbit.phase == "joining"
     for _ in range(50):
         assert orbit.targets(fleet, 0.05)[0].north == pytest.approx(start[0].north)   # not turning yet
@@ -357,7 +362,7 @@ def test_orbit_points_are_on_the_circle_evenly_spaced_and_look_inward():
     center = (50.0, 10.0)
     orbit = Orbit(center=center, radius=20.0)
     orbit.start(fleet)
-    targets = orbit.targets(fleet, 0.05)
+    targets = orbit.start_points(fleet)
     bearings = []
     for t in targets:
         assert geo.distance(t.north, t.east, *center) == pytest.approx(20.0)
@@ -373,7 +378,7 @@ def test_orbit_velocity_is_along_the_circle_not_toward_or_away_from_the_centre()
     center = (50.0, 0.0)
     orbit = Orbit(center=center, radius=20.0, speed=2.0)
     orbit.start(fleet)
-    _put_drones_on(fleet, orbit.targets(fleet, 0.05))
+    _put_drones_on(fleet, orbit.start_points(fleet))
     for _ in range(100):
         targets = orbit.targets(fleet, 0.05)
     for t in targets:
@@ -395,7 +400,7 @@ def test_clockwise_and_counter_clockwise_turn_opposite_ways():
         fleet = FakeFleet([(0.0, 0.0), (0.0, 3.0), (0.0, 6.0)])
         orbit = Orbit(center=(50.0, 0.0), radius=20.0, speed=2.0, clockwise=clockwise)
         orbit.start(fleet)
-        _put_drones_on(fleet, orbit.targets(fleet, 0.05))
+        _put_drones_on(fleet, orbit.start_points(fleet))
         for _ in range(20):
             targets = orbit.targets(fleet, 0.05)
         return targets[0].east

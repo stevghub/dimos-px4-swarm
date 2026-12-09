@@ -60,6 +60,7 @@ Tested on 8 December 2026 against **real PX4** (main, commit `6bd500ab`) running
 | Circling a building by address: outline radius, roof height, climb above the roof, Street View photo | **Verified against mocked replies only** (`tests/test_buildings.py`). No live OpenStreetMap or Google call has been made, and the Street View panel has not been seen in the viewer |
 | Follow the leader along the leader's path, with changeable follower positions | Unit tests, and flown on three PX4 instances: see `docs/TEST_REPORT.md` |
 | A real LLM flying it (Claude or OpenAI) | **Run once, by Steve, on the Aorus** (flight sim test 001): the agent called `swarm_status` and `swarm_move` and trailing worked over a 100 m leg. It stopped between steps and needed `continue`; the instructions now tell it to run the whole sequence, which I have **not** re-tested with a model |
+| Review fixes of 9 December 2026: a drone dropping out of OFFBOARD or disarming, rigid formation turns, separating heights before paths cross, joining a circle round the outside, one program per drone, command answers, launcher only stopping its own simulators | **Verified against pretend drones and a stand-in PX4 binary only** (`tests/test_closed_loop.py`, `tests/test_link.py`). **Not yet flown on PX4**: run the flight tour and `tests/flight/` again before relying on them |
 | Gazebo (`scripts/sim_gazebo.sh`) | **Not verified here.** An earlier version of this launcher started three `gz_x500` on WSL, but drone 1's offboard link gave no heartbeat there and the cause was never found |
 | QGroundControl itself showing three vehicles | **Partly seen** on the Aorus in test 001: vehicles 1 and 2 are visible in the screenshot; vehicle 3 is not shown in it. The port check above is the other evidence |
 | `scripts/add_building.sh` | **Not verified** |
@@ -219,8 +220,10 @@ so keep the layers apart.
 
 1. Looks the address up (place book, Google Maps, OpenStreetMap), then asks OpenStreetMap for the building at that point.
 2. Radius: how far the building's outline reaches from its centre, plus 12 m (at least 15 m).
-3. Roof height: the `height` tag, or the floor count at 3.2 m a floor. If the lowest altitude layer is under the roof plus 10 m, **all drones climb first**, and the circle starts only once they are up. If the map has no height it answers HEIGHT UNKNOWN; tell it the height (`height=`) and it carries on.
+3. Roof height: the `height` tag, or the floor count at 3.2 m a floor. If the lowest altitude layer is under the roof plus 10 m, **all drones climb first**, and the circle starts only once they are up. If the map has no height, the tallest point you gave for the area (asked before takeoff in a simulation) is used as the roof height. With neither, it answers HEIGHT UNKNOWN and **does not start the circle**; tell it the height (`height=`) and it carries on.
 4. Fetches a Street View photo of the address, from the nearest street and turned to face it, and shows it in the Rerun **Street View** panel so you can see which building was meant.
+
+Joining any circle (this one, `swarm_orbit`, `swarm_orbit_gps`) never cuts across it: each drone flies straight to the nearest point of the circle and then slides round it to its starting place, so nobody passes over what is being circled on the way in.
 
 Street View gives a picture, not a measurement: nothing here estimates size or height from the photo. Google's terms
 limit storing and analysing Street View imagery, so one photo is kept in a temporary file, replaced by the next,
@@ -323,7 +326,7 @@ Things to know:
 
 - **The swarm stays within 1000 m of where it took off** (`DIMOS_SWARM_MAX_RANGE`). A place further away is found and reported, but not flown to. Start the simulator near the places you want to visit.
 - **A name can match the wrong place.** Every answer names what the map matched and how far away it is; check it.
-- **Many buildings have no height on the map.** `swarm_orbit_place` takes the roof height from OpenStreetMap's `height` tag, or estimates it from the number of floors (3.2 m each) and says so. With neither, it answers HEIGHT UNKNOWN and the agent asks you; tell it the height and it climbs 10 m above the roof before circling. A floor-count estimate can be wrong by several metres.
+- **Many buildings have no height on the map.** `swarm_orbit_place` takes the roof height from OpenStreetMap's `height` tag, or estimates it from the number of floors (3.2 m each) and says so. With neither (and no tallest point given for the area), it answers HEIGHT UNKNOWN, starts nothing, and the agent asks you; tell it the height and it climbs 10 m above the roof before circling. A floor-count estimate can be wrong by several metres.
 - **Lookups send data out.** The place text and the swarm's approximate position go to Google or OpenStreetMap. Coordinates and place-book names are never sent anywhere.
 
 ## Skills
@@ -362,7 +365,7 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 
 **A shared frame.** PX4 flies in a "local" frame measured from where each drone booted, so every drone thinks it is at zero. The fleet instead reads each drone's latitude and longitude, picks drone 1's start as the origin, and does all its maths in metres north and east of that (`dimos_swarm/geo.py`). `scripts/check_links.py` prints both, side by side.
 
-**One writer.** Only one process may send setpoints to a drone, or they fight. So one module owns the drones and runs one control loop (`dimos_swarm/fleet.py`). Twenty times a second the loop asks the active behaviour "where should each drone be?" and sends the answers. The behaviour modules never talk to a drone.
+**One writer.** Only one process may send setpoints to a drone, or they fight. So one module owns the drones and runs one control loop (`dimos_swarm/fleet.py`). Before connecting, the fleet checks that no other program is listening on its drones' ports and takes a lock on them, so a second copy (the demo script next to the agent, a DimOS left running) is refused with a message instead of quietly fighting the first. Twenty times a second the loop asks the active behaviour "where should each drone be?" and sends the answers. The behaviour modules never talk to a drone.
 
 **Streams one way, RPC the other.** The fleet module publishes the swarm's state on a stream; behaviour modules subscribe to it. To make something happen they call the fleet module by RPC, then watch the stream until the drones arrive before answering the agent.
 
@@ -372,11 +375,15 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 
 ## Safety
 
-- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. Drones may share a height only in the cases under "Horizontal or vertical" above.
+- **Altitude layers are the collision protection.** When the fleet changes shape each drone flies a straight line to its new slot, and those lines can cross. On separate layers (default 10, 13, 16 m) crossing paths pass over and under each other. Drones may share a height only in the cases under "Horizontal or vertical" above. Layers closer than 2 m count as one height.
+- **Leaving one height.** A new behaviour given while drones share a height does not start at once: every drone holds its place until all are at separate heights, and only then do they move. Turning a formation is different and needs no separating: the whole shape swings round its centre as one rigid piece (30 degrees a second at most), so the drones never close on each other.
+- **A drone the swarm no longer controls.** Once flying, every drone must stay armed and in OFFBOARD mode. If one disarms, or PX4 reports another mode (the pilot took it with the RC or the ground station, or PX4 went to a failsafe), the swarm stops sending it anything, never touches its mode, freezes the others, and says `DROPPED OUT`. Status marks it `NOT UNDER SWARM CONTROL`. Carry on with the rest, or land; landing leaves that drone to whoever has it.
+- **Battery.** No takeoff with a reported battery under 30%. In flight a drone dropping under 30% is announced once (`LOW BATTERY`); acting on it is left to you and to PX4's own battery failsafe.
 - **Separation stop.** If two airborne drones on the same layer get within 2 m, or are closing fast enough to get there within 1.5 s, the whole fleet freezes in place and the next skill answer says `SAFETY STOP`. Give any new command to carry on.
 - **Lost drone.** No position from a drone for 2 s freezes the others where they are. Landing then lands the drones it can reach and reports the one it cannot; that drone is left to PX4's own failsafe.
 - **GPS.** Takeoff is refused without a 3D fix on every drone.
 - **Limits.** Nothing is sent further than 1000 m from the takeoff area, faster than 4 m/s, or outside 2 to 120 m altitude. Formation spacing is 3 to 50 m.
+- **Level ground is assumed.** Each drone measures its height from its own takeoff point. If the takeoff points are at different heights, so are the layers. Takeoff warns when the drones' own estimates differ by more than a metre, and the separation stop believes whichever of "height above takeoff" and "height above sea level" says two drones are closer. That is a guard, not a fix: on sloping ground use bigger steps between layers.
 - **Simulator only.** No geofence in PX4 is configured, there is no manual override path, MAVLink here is unauthenticated, and nothing knows about terrain, buildings or airspace on the way to an address. Do not point this at real aircraft. In many countries one pilot flying several aircraft at once also needs specific permission.
 
 ## Tests
@@ -385,6 +392,7 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 ~/dimos/.venv/bin/python -m pytest          # 223 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
 python scripts/swarm_demo.py                # flight test, simulator running
 python scripts/swarm_demo.py --count 5      # the same with five drones (start the simulator with COUNT=5)
+python -m pytest tests/test_closed_loop.py  # the fleet against pretend drones that move: turns, dropouts, joining a circle (no simulator)
 python tests/flight/follow_path.py          # followers fly the leader's path through a corner, simulator running
 python tests/flight/safety_stop.py          # separation stop, simulator running
 python tests/flight/lost_link.py            # kills one autopilot in flight; restart the simulator afterwards

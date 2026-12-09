@@ -57,8 +57,9 @@ class FormationModule(SwarmSkillModule):
 
     @skill
     def swarm_turn(self, heading: float = 0.0) -> str:
-        """Turn the formation to face a compass direction. The drones swing round the centre
-        and all noses point the new way. Only works in a formation.
+        """Turn the formation to face a compass direction. The whole shape swings round its
+        centre as one rigid piece, the shorter way, and all noses point the new way. A half turn
+        of a wide formation takes a while. Only works in a formation.
 
         Args:
             heading: compass direction in degrees (0 north, 90 east, 180 south, 270 west)

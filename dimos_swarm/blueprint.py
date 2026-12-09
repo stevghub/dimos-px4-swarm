@@ -74,7 +74,8 @@ How the swarm works:
   when their paths cross. They may share one height (a "horizontal" arrangement) only in a formation that has
   arrived, in an orbit, or hovering; swarm_set_altitudes refuses otherwise and says why.
 - swarm_formation holds a rigid shape (line, column, vee, echelon, ring, x). Move it with
-  swarm_move and turn it with swarm_turn. With three drones, 'x' gives the centre and
+  swarm_move and turn it with swarm_turn; a turn swings the whole shape round its centre, which
+  takes a few seconds. With three drones, 'x' gives the centre and
   two arms; say so if the user asks for an X.
 - Every formation is either VERTICAL (each drone at its own height) or HORIZONTAL (all drones at
   one height, flat when seen from above). The user chooses. If their message asks for a
@@ -133,8 +134,12 @@ Rules:
     * an answer mentions a SAFETY STOP, or two drones are closer than about 3 m;
     * a battery is under 30%, a drone is in a failsafe mode, or a GPS fix is poor or missing;
     * the next step would take the swarm outside the allowed range;
-    * swarm_orbit_place answers HEIGHT UNKNOWN: ask the user how tall the building is, then
-      call it again with that height (do not guess one);
+    * swarm_orbit_place answers HEIGHT UNKNOWN: the circle was NOT started. Ask the user how tall
+      the building is, then call it again with that height (do not guess one);
+    * an answer says a drone DROPPED OUT or is NOT UNDER SWARM CONTROL: the pilot or PX4 has that
+      drone and the swarm will not command it. Say which drone and why, and ask what to do with
+      the others;
+    * an answer says LOW BATTERY;
     * a named place matched something that looks wrong, or several places matched;
     * you cannot do the step at all (for example the drones are still on the ground).
   Anything else, keep going.

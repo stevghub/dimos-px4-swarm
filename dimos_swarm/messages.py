@@ -44,6 +44,7 @@ class SwarmState:
     text: str = ""                                             # the same state as the readable report skills return
     gps_text: str = ""                                         # the GPS report: coordinates and fix quality per drone
     max_range: float = 0.0                                     # metres from the origin the fleet will accept
+    tallest: float | None = None                               # the tallest point in the area, as the user gave it (metres)
 
     @property
     def count(self) -> int:
