@@ -71,6 +71,18 @@ def _listen_address(connection: str) -> tuple[str, int] | None:
         return None
 
 
+def port_is_free(host: str, port: int) -> bool:
+    """Is nobody listening on this UDP port? (pymavlink itself cannot tell: it shares ports without complaint.)"""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # no SO_REUSEADDR: the bind fails if anyone holds the port
+    try:
+        probe.bind((host, port))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 class _PortClaim:
     """Proof that this process is the only one listening on a drone's MAVLink port.
 
@@ -84,19 +96,17 @@ class _PortClaim:
     def __init__(self, host: str, port: int) -> None:
         self.port = port
         self._fd: int | None = None
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # no SO_REUSEADDR: fails if anyone holds the port
-        try:
-            probe.bind((host, port))
-        except OSError as exc:
-            raise RuntimeError(f"UDP port {port} is already in use by another program") from exc
-        finally:
-            probe.close()
+        if not port_is_free(host, port):
+            raise RuntimeError(f"UDP port {port} is already in use by another program")
         try:
             import fcntl
         except ImportError:      # not a POSIX system: the check above is all there is
             return
         path = os.path.join(tempfile.gettempdir(), f"dimos-px4-swarm-{port}.lock")
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+        except OSError:          # the lock file cannot be opened (another user's, a read-only /tmp): go by the check above
+            return
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -180,7 +190,14 @@ class Fleet:
         missing = [self.links[i].name for i, ok in enumerate(results) if not ok]
         if missing:
             ports = ", ".join(self.links[i].connection_string for i, ok in enumerate(results) if not ok)
+            self.close()     # give the ports and their locks back, so a retry starts clean
             return False, f"No heartbeat from {', '.join(missing)} ({ports}). Is the simulator running?"
+        systems = [link.target_system for link in self.links]
+        if len(set(systems)) != self.count:
+            # Two links hearing the same aircraft would send it two drones' setpoints.
+            heard = ", ".join(f"{link.name} = system {link.target_system}" for link in self.links)
+            self.close()
+            return False, f"Two links reach the same aircraft ({heard}). Each drone needs its own MAVLink system ID and port."
 
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="fleet-loop", daemon=True)
@@ -193,6 +210,7 @@ class Fleet:
                 break
             time.sleep(0.1)
         else:
+            self.close()
             return False, "Connected, but not every drone is reporting a GPS position yet."
         with self._lock:
             first = self.links[0].state
@@ -469,13 +487,17 @@ class Fleet:
     def _start(self, behavior: Behavior) -> None:
         """Make `behavior` the active one, separating the drones by height first if they share one."""
         with self._lock:
-            separate = not isinstance(behavior, Hold) and altitude_layers.shares_height(self.altitudes)
-            if separate:
+            moves = not isinstance(behavior, Hold)
+            if moves and altitude_layers.shares_height(self.altitudes):
                 self.altitudes = altitude_layers.spread(self.altitudes, floor=self.floor_m)
                 self._event(
                     "Drones were at one height; moving them to separate heights "
                     f"({', '.join(f'{a:.0f}' for a in self.altitudes)} m) before changing what they do."
                 )
+            # What counts is where the drones ARE, not what they were last told. Separate heights
+            # asked for a second ago (by the lines above, by an earlier command still waiting, or
+            # by the user) have not been reached yet, and a climb after takeoff has not finished.
+            separate = moves and self.flying() and self._heights_shared_now()
             behavior.start(self)
             self.behavior = behavior
             self._separating_warned = False
@@ -488,6 +510,22 @@ class Fleet:
             else:
                 self._separating = None
                 self._last_targets = behavior.targets(self, 0.0)
+
+    def _heights_shared_now(self) -> bool:
+        """Are any two of the drones being flown at (about) one height at this moment, by their telemetry?"""
+        return altitude_layers.shares_height([self.position(i)[2] for i in self.active()])
+
+    def _separated_now(self) -> bool:
+        """Have the drones being flown reached their layers, and are they really clear of each other in height?
+
+        Being within tolerance of a layer is not enough by itself: two drones each 0.7 m off layers
+        2 m apart would be 0.6 m apart. So the real gaps must also be outside the band in which the
+        proximity check treats two drones as being on one level.
+        """
+        if not self._at_layers():
+            return False
+        heights = sorted(self.position(i)[2] for i in self.active())
+        return all(b - a > self.min_vertical + 0.2 for a, b in zip(heights, heights[1:]))
 
     def _holding_targets(self, spots: list[tuple[float, float]]) -> list[Target]:
         return [Target(north, east, self.altitudes[i]) for i, (north, east) in enumerate(spots)]
@@ -816,7 +854,7 @@ class Fleet:
         """A new behaviour is waiting for separate heights: keep every drone where it was until they are reached."""
         assert self._separating is not None
         spots, since = self._separating
-        if self._at_layers():
+        if self._separated_now():
             self._separating = None
             return
         self._last_targets = self._holding_targets(spots)

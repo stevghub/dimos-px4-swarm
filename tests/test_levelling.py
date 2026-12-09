@@ -348,3 +348,43 @@ def test_the_tallest_point_travels_with_the_swarm_state():
 
     assert SwarmState(stamp=0.0, connected=True, flying=True, settled=True, behavior="hold").tallest is None
     assert SwarmState(stamp=0.0, connected=True, flying=True, settled=True, behavior="hold", tallest=30.0).tallest == 30.0
+
+
+def test_two_connection_attempts_at_once_make_one_fleet(monkeypatch):
+    import threading
+
+    import dimos_swarm.modules.fleet_module as fleet_module_file
+
+    made = []
+
+    class SlowFleet:
+        def __init__(self, links, max_speed):
+            made.append(self)
+            self.floor_m = 0.0
+
+        def connect(self):
+            time.sleep(0.3)
+            return True, "Connected to 3 drones."
+
+        def status_text(self):
+            return "status"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fleet_module_file, "Fleet", SlowFleet)
+    module = object.__new__(SwarmFleetModule)
+    module.fleet = None
+    module._connect_thread = None
+    module._connect_message = "Not connected yet."
+    module._tallest = None
+    module.config = SimpleNamespace(connections=[], count=3, base_port=14540, max_speed=4.0)
+    answers = []
+    callers = [threading.Thread(target=lambda: answers.append(module.swarm_connect())) for _ in range(2)]
+    for caller in callers:
+        caller.start()
+        time.sleep(0.05)
+    for caller in callers:
+        caller.join()
+    assert len(made) == 1
+    assert sorted(a.splitlines()[0] for a in answers) == ["Connected to 3 drones.", "Still connecting. Try again in a few seconds."]

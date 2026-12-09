@@ -21,10 +21,15 @@ drone 1" is worked out from GPS and shows where they really are.
 from __future__ import annotations
 
 import math
+import os
 import sys
 import time
 
 from pymavlink import mavutil
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from dimos_swarm.fleet import port_is_free  # noqa: E402
 
 GCS_PORT = 14550
 BASE_PORT = 14540
@@ -33,6 +38,10 @@ METRES_PER_DEGREE = 111_320.0
 
 def systems_on_gcs_port(seconds: float = 4.0) -> set[int]:
     """Listen where QGroundControl listens and collect the autopilots that show up."""
+    # pymavlink would open the port even with QGroundControl on it, and then the two would each
+    # get only some of the messages. So look first, and say so instead.
+    if not port_is_free("0.0.0.0", GCS_PORT):
+        raise OSError("the port is in use")
     link = mavutil.mavlink_connection(f"udpin:0.0.0.0:{GCS_PORT}")
     seen: set[int] = set()
     end = time.monotonic() + seconds
@@ -48,6 +57,8 @@ def systems_on_gcs_port(seconds: float = 4.0) -> set[int]:
 
 def read_drone(index: int):
     port = BASE_PORT + index
+    if not port_is_free("0.0.0.0", port):
+        return "busy"       # listening here as well would take telemetry away from whatever is flying the drone
     link = mavutil.mavlink_connection(f"udpin:0.0.0.0:{port}")
     try:
         if link.wait_heartbeat(timeout=8) is None:
@@ -86,7 +97,11 @@ def main() -> int:
     drones = []
     for i in range(count):
         d = read_drone(i)
-        if d is None:
+        if d == "busy":
+            print(f"   PROBLEM: drone {i + 1}: UDP {BASE_PORT + i} is in use by another program (DimOS, the demo "
+                  "script). Stop it first: only one program can listen to a drone.")
+            problems += 1
+        elif d is None:
             print(f"   PROBLEM: drone {i + 1}: no heartbeat on UDP {BASE_PORT + i}. "
                   "Is the simulator running, and is DimOS (or anything else) already using that port?")
             problems += 1

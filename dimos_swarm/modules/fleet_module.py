@@ -72,6 +72,8 @@ class SwarmFleetModule(Module):
 
     config: SwarmFleetConfig
 
+    _connect_lock = threading.Lock()   # one connection attempt at a time (the startup thread, or swarm_connect)
+
     # Outputs
     swarm_state: Out[SwarmState]   # the whole swarm, five times a second
     gps_location: Out[LatLon]      # GPS of the middle of the group, once a second
@@ -107,22 +109,37 @@ class SwarmFleetModule(Module):
     def stop(self) -> None:
         self._publishing = False
         if self.fleet is not None:
+            if self.fleet.flying():
+                # Stopping does not land anything. Say so where it will be seen.
+                logger.error(
+                    "Swarm: stopped while drones are flying. Setpoints end now, so PX4's own offboard-loss "
+                    "failsafe decides what each drone does. Land with swarm_land before stopping."
+                )
             self.fleet.close()
         super().stop()
 
-    def _connect(self) -> None:
-        links = list(self.config.connections) or default_connections(self.config.count, self.config.base_port)
-        fleet = Fleet(links, max_speed=self.config.max_speed)
-        ok, message = fleet.connect()
-        self._connect_message = message
-        if ok:
-            if getattr(self, "_tallest", None) is not None:
-                fleet.floor_m = self._tallest + CLEARANCE_M
-            self.fleet = fleet
-            logger.info(f"Swarm: {message}")
-        else:
-            fleet.close()
-            logger.error(f"Swarm: {message}")
+    def _connect(self) -> bool:
+        """Try to connect. False if another attempt is already under way (nothing is done then)."""
+        if not self._connect_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.fleet is not None:
+                return True
+            links = list(self.config.connections) or default_connections(self.config.count, self.config.base_port)
+            fleet = Fleet(links, max_speed=self.config.max_speed)
+            ok, message = fleet.connect()
+            self._connect_message = message
+            if ok:
+                if getattr(self, "_tallest", None) is not None:
+                    fleet.floor_m = self._tallest + CLEARANCE_M
+                self.fleet = fleet
+                logger.info(f"Swarm: {message}")
+            else:
+                fleet.close()
+                logger.error(f"Swarm: {message}")
+            return True
+        finally:
+            self._connect_lock.release()
 
     # ---- the Out streams --------------------------------------------------------
 
@@ -453,8 +470,11 @@ class SwarmFleetModule(Module):
         self.fleet.set_altitudes([float(a) for a in altitudes])
         lead = "Altitude layers set to " + ", ".join(f"{a:g} m" for a in altitudes) + "."
         if altitude_layers.shares_height([float(a) for a in altitudes]):
+            level = max(altitudes) - min(altitudes) < 0.01
             warning = (
-                "The drones will share one height. That is safe only while they hold this shape or keep circling; "
+                ("The drones will share one height. " if level else
+                 f"Some drones will be less than {altitude_layers.SAFE_GAP_M:g} m apart in height, which counts as sharing one. ")
+                + "That is safe only while they hold this shape or keep circling; "
                 "any other command separates them again first."
             )
         return f"{lead} {warning}".strip()
@@ -511,7 +531,10 @@ class SwarmFleetModule(Module):
             return "Already connected.\n" + self.fleet.status_text()
         if self._connect_thread is not None and self._connect_thread.is_alive():
             return "Still connecting. Try again in a few seconds."
-        self._connect()
+        if not self._connect():
+            return "Still connecting. Try again in a few seconds."
+        if self.fleet is not None:
+            return f"{self._connect_message}\n{self.fleet.status_text()}"
         return self._connect_message
 
     @skill

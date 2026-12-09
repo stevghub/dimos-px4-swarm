@@ -226,6 +226,65 @@ def test_a_command_given_while_separating_is_not_lost():
     assert fleet.center()[0] == pytest.approx(40.0, abs=1.0)
 
 
+def test_a_second_command_while_separating_does_not_start_early():
+    """The second pass of the review: the heights asked for are not the heights the drones are at."""
+    fleet, _ = in_formation("line", 4.0, level_at=12.0)
+    spots = [(drone.north, drone.east) for drone in fleet.links]
+    fleet.set_behavior(Formation("line", 4.0, 180.0))        # starts separating ...
+    fly(fleet, 0.3)
+    fleet.set_behavior(Formation("column", 4.0, 90.0))       # ... and is replaced before they are apart
+    assert fleet._separating is not None
+    moved_while_close = []
+
+    def watch(_):
+        heights = sorted(drone.alt for drone in fleet.links)
+        if min(b - a for a, b in zip(heights, heights[1:])) < 1.5:
+            moved_while_close.append(max(
+                math.hypot(drone.north - spots[i][0], drone.east - spots[i][1]) for i, drone in enumerate(fleet.links)
+            ))
+
+    fly(fleet, 60.0, each=watch)
+    assert not safety_stops(fleet) and max(moved_while_close) < 0.5
+    assert fleet.settled(horizontal=1.0) and fleet.behavior.shape == "column"
+
+
+def test_a_command_right_after_asking_for_separate_heights_still_waits_for_them():
+    fleet, _ = in_formation("line", 4.0, level_at=12.0)
+    fleet.set_altitudes([10.0, 14.0, 18.0])                  # separate heights asked for, not yet reached
+    fleet.set_behavior(Formation("line", 4.0, 180.0))
+    assert fleet._separating is not None and fleet.altitudes == [10.0, 14.0, 18.0]
+    flight = fly(fleet, 60.0)
+    assert not safety_stops(fleet) and flight.closest_on_one_level > 3.0
+    assert fleet.settled(horizontal=1.0)
+
+
+def test_a_command_during_the_climb_after_takeoff_waits_for_the_layers():
+    fleet = airborne_fleet()
+    for drone in fleet.links:                                 # all three still low, just off the ground
+        drone.alt = 2.0
+        drone.report()
+    fleet.set_behavior(VEE())
+    assert fleet._separating is not None
+    assert fly_until(fleet, lambda: fleet._separating is None, 30.0)
+    assert [drone.alt for drone in fleet.links] == pytest.approx([10.0, 13.0, 16.0], abs=0.75)
+
+
+def test_separating_ends_on_real_gaps_not_on_being_near_a_layer():
+    fleet, _ = in_formation("line", 4.0, level_at=12.0)
+    fleet.set_altitudes([11.0, 13.0, 15.0])                  # layers only 2 m apart
+    fleet.set_behavior(Formation("line", 4.0, 180.0))
+    gaps_when_released = []
+
+    def watch(_):
+        if fleet._separating is None and not gaps_when_released:
+            heights = sorted(drone.alt for drone in fleet.links)
+            gaps_when_released.append(min(b - a for a, b in zip(heights, heights[1:])))
+
+    fly(fleet, 60.0, each=watch)
+    assert gaps_when_released and gaps_when_released[0] > 1.5
+    assert not safety_stops(fleet) and fleet.settled(horizontal=1.0)
+
+
 def test_holding_does_not_separate_a_level_formation():
     fleet, _ = in_formation("line", 4.0, level_at=12.0)
     fleet.set_behavior(Hold())

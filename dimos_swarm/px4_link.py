@@ -158,18 +158,20 @@ class Px4Link:
         return False
 
     def close(self) -> None:
-        if self._mav is not None:
-            self._mav.close()
+        mav, self._mav = self._mav, None
+        if mav is not None:
+            mav.close()
         self.connected = False
 
     # ---- called by the control loop only ----------------------------------
 
     def poll(self) -> None:
         """Read every waiting message, update `state`, and send queued commands."""
-        if self._mav is None:
+        mav = self._mav      # one look: `close()` on another thread may clear it
+        if mav is None:
             return
         while True:
-            msg = self._mav.recv_match(blocking=False)
+            msg = mav.recv_match(blocking=False)
             if msg is None:
                 break
             if msg.get_srcSystem() != self.target_system:
@@ -185,7 +187,13 @@ class Px4Link:
                     s.heading = msg.hdg / 100.0
                 s.last_position_time = time.monotonic()
             elif kind == "HEARTBEAT":
-                if msg.autopilot != mavutil.mavlink.MAV_AUTOPILOT_INVALID:
+                # Only the autopilot's own heartbeat says what mode the drone is in and whether it is
+                # armed. Another component of the same aircraft (a camera, a companion computer) sends
+                # heartbeats too, and taking one of those for the autopilot's would read as "disarmed".
+                if (
+                    msg.autopilot != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+                    and msg.get_srcComponent() == self.target_component
+                ):
                     self._on_heartbeat(msg)
             elif kind == "GPS_RAW_INT":
                 self.state.gps_fix = int(msg.fix_type)
@@ -218,12 +226,12 @@ class Px4Link:
             if pending.wait:
                 self._waiting[pending.command] = pending
             p = pending.params + (0.0,) * (7 - len(pending.params))
-            self._mav.mav.command_long_send(self.target_system, self.target_component, pending.command, 0, *p[:7])
+            mav.mav.command_long_send(self.target_system, self.target_component, pending.command, 0, *p[:7])
 
         # Tell PX4 we are alive once a second.
         now = time.monotonic()
         if now - self._last_heartbeat_sent >= 1.0:
-            self._mav.mav.heartbeat_send(
+            mav.mav.heartbeat_send(
                 mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0
             )
             self._last_heartbeat_sent = now
@@ -248,10 +256,11 @@ class Px4Link:
         the target is about to do, so it leans into a turn or starts braking
         at the right moment instead of reacting late and overshooting.
         """
-        if self._mav is None:
+        mav = self._mav
+        if mav is None:
             return
         mask = _MASK_NO_YAW if yaw_deg is None else _MASK_FULL
-        self._mav.mav.set_position_target_global_int_send(
+        mav.mav.set_position_target_global_int_send(
             0,
             self.target_system,
             self.target_component,

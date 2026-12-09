@@ -389,7 +389,7 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 ## Tests
 
 ```bash
-~/dimos/.venv/bin/python -m pytest          # 223 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
+~/dimos/.venv/bin/python -m pytest          # 315 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
 python scripts/swarm_demo.py                # flight test, simulator running
 python scripts/swarm_demo.py --count 5      # the same with five drones (start the simulator with COUNT=5)
 python -m pytest tests/test_closed_loop.py  # the fleet against pretend drones that move: turns, dropouts, joining a circle (no simulator)
@@ -420,6 +420,7 @@ DIMOS_SWARM_MODEL_FIXTURE=tests/fixtures/agent_places_gps.json \
 | `COUNT`, `SPACING` | `3`, `3` | Simulator: number of drones and metres between start points |
 | `PX4_HOME_LAT`, `PX4_HOME_LON`, `PX4_HOME_ALT` | Zurich | Simulator: where the drones start. Gazebo needs all three |
 | `HEADLESS` | unset | `1` runs Gazebo without the 3D window |
+| `STOP_OTHER_SIMS` | unset | The simulator launchers stop only the PX4 and Gazebo they started themselves. `1` makes them stop every PX4 and Gazebo on the machine first, as they used to |
 | `DIMOS_SWARM_COUNT` | `3` | Number of drones the fleet module connects to |
 | `DIMOS_SWARM_BASE_PORT` | `14540` | Drone 1's MAVLink UDP port; drone N uses the next ones |
 | `DIMOS_SWARM_MAX_RANGE` | `1000` | Metres from the takeoff area the swarm may go |
