@@ -111,6 +111,7 @@ def test_starting_twice_does_not_launch_a_second_simulator(tmp_path):
 # ---- PX4's own simulator is the default; Gazebo is only used when asked for --------------------
 
 def test_the_default_simulator_is_px4s_own_not_gazebo():
+    pytest.importorskip("dimos", reason="DimOS is not installed in this Python")
     from dimos_swarm.modules.simulator_module import SimulatorConfig
     assert SimulatorSettings().kind == "sih"
     assert SimulatorConfig().kind == "sih"

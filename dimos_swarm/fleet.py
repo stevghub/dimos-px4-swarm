@@ -224,16 +224,6 @@ class Fleet:
                     return i, j, h, v, closing
         return None
 
-    def target_errors(self) -> list[tuple[float, float]]:
-        """Per drone: (horizontal, vertical) distance from where the behaviour wants it."""
-        with self._lock:
-            targets = list(self._last_targets)
-        errors = []
-        for i, tgt in enumerate(targets):
-            north, east, alt = self.position(i)
-            errors.append((math.hypot(tgt.north - north, tgt.east - east), abs(tgt.alt - alt)))
-        return errors
-
     def settled(self, horizontal: float = 0.5, vertical: float = 0.5, yaw: float = 15.0) -> bool:
         """True when every drone has stopped being moved and is sitting on its target.
 

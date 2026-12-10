@@ -106,7 +106,7 @@ class _PendingCommand:
     command: int
     params: tuple[float, ...]
     done: threading.Event = field(default_factory=threading.Event)
-    result: int | None = None
+    result: int = -1               # PX4's answer once `done` is set; -1 until then
 
 
 class Px4Link:

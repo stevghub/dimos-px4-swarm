@@ -13,6 +13,7 @@ from __future__ import annotations
 from dimos.agents.annotation import skill
 
 from .. import geo
+from ..spec import refused
 from .base import SwarmSkillModule
 
 
@@ -50,6 +51,8 @@ class GpsNavigationModule(SwarmSkillModule):
             return state.text
         north, east = geo.to_north_east(latitude, longitude, *state.origin)
         answer = self._fleet.fleet_go_to(north, east, float(speed))
+        if refused(answer):
+            return answer       # said as it is: a "Target ..." in front would hide that nothing is moving
         return self._finish_trip(f"Target {geo.format_lat_lon(latitude, longitude)}. {answer}", state, north, east)
 
     def _finish_trip(self, answer: str, state, north: float, east: float) -> str:  # type: ignore[no-untyped-def]

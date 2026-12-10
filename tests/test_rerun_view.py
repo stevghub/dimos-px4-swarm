@@ -39,6 +39,7 @@ def test_drones_get_a_dot_an_arrow_and_a_height_line_each():
     assert set(out) == {
         "world/swarm/drones", "world/swarm/heading", "world/swarm/height", "world/swarm/camera_footprint",
         "plots/altitude/drone_1", "plots/altitude/drone_2", "plots/altitude/drone_3",
+        "world/swarm/track/drone_1", "world/swarm/track/drone_2", "world/swarm/track/drone_3", "world/swarm/track/swarm",
     }
     assert isinstance(out["plots/altitude/drone_2"], rr.Scalars)
     assert isinstance(out["world/swarm/drones"], rr.Points3D)
@@ -147,3 +148,34 @@ def test_the_top_of_the_picture_is_where_the_nose_points():
 def test_every_drone_gets_a_footprint_drawn():
     out = {entry[0] for entry in rerun_view.render_drones(poses(pose(0, 0, 10), pose(3, 0, 13), pose(6, 0, 16)))}
     assert "world/swarm/camera_footprint" in out
+
+
+# ---- the cameras follow a drone by themselves --------------------------------------------------
+
+def test_every_drone_and_the_group_has_something_for_the_camera_to_follow():
+    out = rerun_view.render_drones(poses(pose(0, 0, 10), pose(3, 0, 13), pose(6, 0, 16)))
+    moves = {entry[0]: entry[1] for entry in out if isinstance(entry[1], rr.Transform3D)}
+    assert set(moves) == {f"world/swarm/track/{n}" for n in ("drone_1", "drone_2", "drone_3", "swarm")}
+    assert [float(v) for v in moves["world/swarm/track/drone_2"].translation.as_arrow_array()[0].as_py()] == [3.0, 0.0, 13.0]
+    assert [float(v) for v in moves["world/swarm/track/swarm"].translation.as_arrow_array()[0].as_py()] == [3.0, 0.0, 13.0]
+
+
+def test_the_follow_setting_picks_the_drone_and_defaults_to_drone_one(monkeypatch):
+    monkeypatch.delenv("DIMOS_SWARM_FOLLOW", raising=False)
+    assert rerun_view.follow_entity() == "world/swarm/track/drone_1"
+    for value, want in (("2", "world/swarm/track/drone_2"), ("swarm", "world/swarm/track/swarm"),
+                        ("none", None), ("off", None), ("nonsense", "world/swarm/track/drone_1")):
+        monkeypatch.setenv("DIMOS_SWARM_FOLLOW", value)
+        assert rerun_view.follow_entity() == want, value
+
+
+def test_the_layout_tells_the_3d_views_to_track_the_followed_drone(monkeypatch):
+    def tracked():
+        layout = rerun_view.swarm_rerun_layout()
+        views = [layout.root_container.contents[0], layout.root_container.contents[1].contents[0]]   # main 3D, top-down
+        return [str(v.properties["EyeControls3D"]) for v in views]
+
+    monkeypatch.setenv("DIMOS_SWARM_FOLLOW", "2")
+    assert all("world/swarm/track/drone_2" in text for text in tracked())
+    monkeypatch.setenv("DIMOS_SWARM_FOLLOW", "none")
+    assert not any("world/swarm/track" in text for text in tracked())

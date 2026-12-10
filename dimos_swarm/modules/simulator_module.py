@@ -6,6 +6,7 @@ finds the drones on their UDP ports as soon as they exist (see `connect_wait_s` 
 """
 from __future__ import annotations
 
+from dimos.agents.annotation import skill
 from dimos.core.core import rpc
 from dimos.core.module import Module, ModuleConfig
 from dimos.utils.logging_config import setup_logger
@@ -62,13 +63,13 @@ class SimulatorModule(Module):
         self._sim.stop()
         super().stop()
 
-    @rpc
+    @skill
     def simulator_status(self) -> str:
-        """Is the simulator starting, running, or stopped, and why."""
+        """Say whether the simulator is starting, running or stopped, and why."""
         return self._sim.status_text()
 
-    @rpc
+    @skill
     def simulator_world(self) -> str:
-        """What is in the Gazebo world, and which building is the tallest. Offer this to the person as a suggestion for
-        the tallest point; the answer to `swarm_set_tallest_point` is still theirs to give."""
+        """Say what is in the Gazebo world and which building is the tallest. Offer the answer to the person as a
+        suggestion for the tallest point; their own answer to swarm_set_tallest_point still decides."""
         return self._sim.world_text() or "This simulator has no world file to read."

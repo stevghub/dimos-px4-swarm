@@ -121,9 +121,12 @@ class SwarmFleetModule(Module):
             ok, message = fleet.connect()
             self._connect_message = message
             if ok:
-                if getattr(self, "_tallest", None) is not None:
-                    fleet.floor_m = self._tallest + CLEARANCE_M
                 self.fleet = fleet
+                # Apply the tallest point only after the fleet is visible to swarm_set_tallest_point: an answer
+                # given while we were connecting is then applied by one of the two, never missed by both.
+                tallest = getattr(self, "_tallest", None)
+                if tallest is not None:
+                    fleet.floor_m = tallest + CLEARANCE_M
                 logger.info(f"Swarm: {message}")
                 return
             fleet.close()
@@ -323,7 +326,7 @@ class SwarmFleetModule(Module):
                 f"Refused: a horizontal formation needs at least {LEVEL_MIN_SPACING_M:g} m between drones, because at one "
                 "height the proximity safety stop fires when two drones come within about 2 m."
             )
-        mode = self.fleet.form(Formation(shape, float(spacing), float(heading)), level, float(altitude) or None)
+        self.fleet.form(Formation(shape, float(spacing), float(heading)), level, float(altitude) or None)
         if not level:
             return f"Forming '{shape}', vertical (each drone at its own height), with {spacing:g} m spacing, facing {heading % 360:.0f}."
         return (
@@ -525,7 +528,7 @@ class SwarmFleetModule(Module):
             self.fleet.climb_then([float(a) for a in climb_first], orbit)
         else:
             self.fleet.set_behavior(orbit)
-        lap_time = 2 * 3.14159 * radius / speed
+        lap_time = 2 * math.pi * radius / speed
         centre = geo.format_lat_lon(*self.fleet.to_lat_lon(north, east))
         how_long = (
             "They keep circling until told otherwise."
@@ -678,7 +681,8 @@ class SwarmFleetModule(Module):
                     return  # the user asked for something else in the meantime
                 if home.finished():
                     time.sleep(2.0)
-                    self.fleet.land()
+                    if self.fleet.behavior is home:   # the user may have given another command during the pause
+                        self.fleet.land()
                     return
                 time.sleep(0.2)
 

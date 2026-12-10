@@ -119,14 +119,13 @@ class SimulatorProcess:
             self._log_path = str(log_dir / f"simulator_{self.settings.kind}.log")
             self._ready.clear()
             self._problem = ""
-            log = open(self._log_path, "wb")
-            self._proc = subprocess.Popen(
-                ["bash", str(self.script_path())],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                env=self.environment(), cwd=str(self.script_path().parent.parent),
-                start_new_session=True,    # its own process group, so stopping it stops every child
-            )
-            log.close()
+            with open(self._log_path, "wb") as log:
+                self._proc = subprocess.Popen(
+                    ["bash", str(self.script_path())],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    env=self.environment(), cwd=str(self.script_path().parent.parent),
+                    start_new_session=True,    # its own process group, so stopping it stops every child
+                )
             self._started_at = time.monotonic()
             threading.Thread(target=self._watch, name="simulator-watch", daemon=True).start()
             return ""

@@ -223,6 +223,9 @@ How it is wired: the fleet module publishes four streams of standard DimOS messa
 ```bash
 DIMOS_SWARM_VIEWER=web  ./scripts/agent.sh    # viewer in the browser instead of a window
 DIMOS_SWARM_VIEWER=none ./scripts/agent.sh    # no viewer
+DIMOS_SWARM_FOLLOW=2    ./scripts/agent.sh    # the 3D and top-down cameras follow drone 2 (default 1, the leader)
+DIMOS_SWARM_FOLLOW=swarm ./scripts/agent.sh   # follow the middle of the group
+DIMOS_SWARM_FOLLOW=none ./scripts/agent.sh    # do not follow: the cameras stay where you leave them
 ```
 
 The viewer shows what PX4 reports, not a rendered world: there are no buildings, terrain or aircraft models in it. For that you need Gazebo (`scripts/sim_gazebo.sh`).

@@ -18,7 +18,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
-from dimos_swarm import Fleet, altitude_layers, default_connections, geo
+from dimos_swarm import Fleet, default_connections, geo
 from dimos_swarm.behaviors import Formation, GoHome, Orbit, shape_slots
 
 RESULTS: list[tuple[bool, str]] = []

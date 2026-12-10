@@ -33,10 +33,18 @@ def closest_horizontal(fleet: Fleet) -> float:
     return best
 
 
-def fly_swap(fleet: Fleet, spacing: float) -> tuple[bool, float, bool]:
-    """Wide line, then turn it 180 degrees. Returns (stopped by safety, closest same-layer approach, finished)."""
+def fly_swap(fleet: Fleet, spacing: float, unsafe: bool = False) -> tuple[bool, float, bool]:
+    """Wide line, then turn it 180 degrees. Returns (stopped by safety, closest same-layer approach, finished).
+
+    `unsafe` forces the line in at the heights the drones are at. `set_behavior` would not: when the drones share
+    one height it first gives them separate heights, so that a swap can never meet at one height. That is the
+    first line of defence; this test is about the second, the proximity stop that fires if the first is bypassed.
+    """
     line = Formation("line", spacing, heading=0.0)
-    fleet.set_behavior(line)
+    if unsafe:
+        fleet._apply_behavior(line)
+    else:
+        fleet.set_behavior(line)
     fleet.wait_until_settled(60)
     events_before = len(fleet.events)
     line.turn_to(180.0)
@@ -73,7 +81,7 @@ def main() -> int:
         if not ok:
             print("takeoff failed:", msg)
             return 1
-        stopped, closest, _ = fly_swap(fleet, spacing=15.0)
+        stopped, closest, _ = fly_swap(fleet, spacing=15.0, unsafe=True)
         good = stopped and closest >= 1.0
         failures += 0 if good else 1
         print(f"  {'PASS' if good else 'FAIL'}  safety stop fired: {stopped}; closest same-layer approach {closest:.2f} m")

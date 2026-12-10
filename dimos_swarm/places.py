@@ -262,10 +262,11 @@ def building_at(lat: float, lon: float, fetch=None) -> dict | None:
     extra = result.get("extratags") or {}
     reach = _outline_reach_m(result.get("geojson") or {}, lat, lon)
     height, source = None, ""
-    if "height" in extra and _parse_height(extra["height"]) is not None:
-        height, source = _parse_height(extra["height"]), "OpenStreetMap height tag"
-    elif "building:levels" in extra and _parse_height(extra["building:levels"]) is not None:
-        levels = _parse_height(extra["building:levels"])
+    tagged = _parse_height(extra["height"]) if "height" in extra else None
+    levels = _parse_height(extra["building:levels"]) if "building:levels" in extra else None
+    if tagged is not None:
+        height, source = tagged, "OpenStreetMap height tag"
+    elif levels is not None:
         height, source = levels * _FLOOR_HEIGHT_M, f"estimated from {levels:g} floors"
     if reach is None and height is None:
         return None

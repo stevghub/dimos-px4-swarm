@@ -29,6 +29,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Sequence
 from typing import Any
 
 # One colour per drone, repeated if there are more drones than colours.
@@ -48,6 +49,22 @@ COLORS = [
 CAMERA_FOV_H_RAD = 1.74
 CAMERA_ASPECT = 960.0 / 1280.0   # picture height over width
 TOP_DOWN_HEIGHT_M = 120.0  # how high above the swarm the top-down camera starts
+TRACK = "world/swarm/track"  # a transform per drone (and one for the group's centre) for the camera to follow
+
+
+def follow_entity() -> str | None:
+    """Which entity the 3D cameras follow, from DIMOS_SWARM_FOLLOW: 1, 2, 3 ... (that drone), swarm, or none.
+
+    The default is drone 1, the leader, so the view stays on the swarm without a double-click.
+    """
+    import os
+
+    choice = os.environ.get("DIMOS_SWARM_FOLLOW", "1").strip().lower()
+    if choice in ("none", "off", "0", "no"):
+        return None
+    if choice in ("swarm", "all", "group", "centre", "center"):
+        return f"{TRACK}/swarm"
+    return f"{TRACK}/drone_{int(choice)}" if choice.isdigit() else f"{TRACK}/drone_1"
 TRAIL_POINTS = 400        # how much history each trail keeps
 TRAIL_STEP_M = 0.5        # a point is added once a drone has moved this far
 TRAIL_RESET_M = 30.0      # a jump this big means the simulator restarted: start the trail again
@@ -100,7 +117,7 @@ def _heading_vector(pose: Any, length: float) -> list[float]:
     return [length * math.cos(yaw), length * math.sin(yaw), 0.0]
 
 
-def _extend(trails: list[deque[Any]], points: list[tuple[float, ...]], step: float, jump: float) -> bool:
+def _extend(trails: list[deque[Any]], points: Sequence[Sequence[float]], step: float, jump: float) -> bool:
     """Add each drone's newest point to its trail, if it has moved far enough to be worth a point.
 
     Returns True when any trail changed, so a hovering swarm does not keep
@@ -167,6 +184,13 @@ def render_drones(msg: Any) -> list[tuple[str, Any]]:
             ),
         )
     )
+    # What the cameras follow: a transform at each drone (and at the middle of the group) with a point that
+    # cannot be seen, so the 3D views can track it as it moves (see `follow_entity`).
+    centre = (sum(p[0] for p in positions) / len(positions), sum(p[1] for p in positions) / len(positions),
+              sum(p[2] for p in positions) / len(positions))
+    for name, (x, y, z) in [(f"drone_{i + 1}", p) for i, p in enumerate(positions)] + [("swarm", centre)]:
+        out.append((f"{TRACK}/{name}", rr.Transform3D(translation=[x, y, z])))
+        out.append((f"{TRACK}/{name}", rr.Points3D([[0.0, 0.0, 0.0]], radii=0.01, colors=[(0, 0, 0, 0)])))
     # One line per drone on the altitude chart. This is where "a different altitude for
     # every drone" is easiest to see.
     if _styled["count"] != len(positions):
@@ -272,6 +296,7 @@ def swarm_rerun_layout() -> Any:
                 position=[0.0, 0.0, TOP_DOWN_HEIGHT_M],
                 look_target=[0.0, 0.0, 0.0],
                 eye_up=[0.0, 1.0, 0.0],
+                tracking_entity=follow_entity(),
             ),
         )
     ]
@@ -291,6 +316,7 @@ def swarm_rerun_layout() -> Any:
                 name="Swarm (x east, y north, z up)",
                 background=rrb.Background(kind="SolidColor", color=[0, 0, 0]),
                 line_grid=rrb.LineGrid3D(plane=rr.components.Plane3D.XY.with_distance(0.0)),
+                eye_controls=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, tracking_entity=follow_entity()),
             ),
             rrb.Vertical(*right, row_shares=shares),
             column_shares=[3, 2],
