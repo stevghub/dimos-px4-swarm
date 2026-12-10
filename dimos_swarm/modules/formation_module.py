@@ -33,18 +33,21 @@ class FormationModule(SwarmSkillModule):
         echelon (diagonal), ring (evenly round a circle; three drones make a triangle),
         x (drone 1 in the centre, others on diagonal arms; a full X needs five drones).
 
-        `plane` is required and the user must choose it: ask them "horizontal or vertical?" if
-        they have not said. "vertical" keeps every drone at its own height, so the shape is
-        seen from the side as a staircase. "horizontal" puts all drones at one height, so the
-        shape is flat when seen from above; they arrive at separate heights first and come to
-        one height once everyone is in place.
+        `plane` is required. If the user asks for the shape STANDING UP in the air, like a wall or
+        a triangle with one drone on top ("vertical triangle", "upright"), use plane="upright" and
+        do not ask: every drone is in one vertical plane facing `heading`, drone 1 at the top of a
+        triangle (ring with three drones is an equilateral triangle). Otherwise the user must choose:
+        ask them "horizontal or vertical?" if they have not said. "vertical" keeps every drone at its
+        own height, so the shape is seen from the side as a staircase. "horizontal" puts all drones at
+        one height, so the shape is flat when seen from above; they arrive at separate heights first
+        and come to one height once everyone is in place.
 
         Args:
             shape: one of line, column, vee, echelon, ring, x
             spacing: metres between neighbouring drones (3 to 50; a horizontal formation needs 4 or more)
             heading: compass direction the formation faces, in degrees (0 north, 90 east)
-            plane: "vertical" (each drone at its own height) or "horizontal" (all at one height). Ask the user.
-            altitude: for a horizontal formation, the one height in metres; 0 keeps the group's average height
+            plane: "upright" (standing in one vertical plane), "vertical" (each drone at its own height) or "horizontal" (all at one height). Ask the user unless they said "upright" or "standing up".
+            altitude: horizontal: the one height in metres; upright: the height of the lowest drones; 0 keeps the group's average height (upright: the lowest drone's current height)
         """
         shape = str(shape).strip().lower()
         if shape not in SHAPES:

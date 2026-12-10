@@ -414,7 +414,25 @@ class Fleet:
         ).start()
         return "level" if level else "stacked"
 
-    def _form_steps(self, serial: int, formation: Behavior, level: bool, target: float, spread_first: bool) -> None:
+    def form_upright(self, formation: Behavior, final_altitudes: list[float]) -> str:
+        """Start a formation that stands upright in one vertical plane, without holding the caller up.
+
+        The same care as a level formation, because the drones that end at one height (the base of a
+        triangle) must not meet on the way: separate heights first, fly the shape, and only when
+        everyone has arrived go to the final heights, which is straight up or down from each place.
+        """
+        with self._lock:
+            self._plan_serial += 1
+            serial = self._plan_serial
+            needs_spread = altitude_layers.shares_height(self.altitudes)
+        threading.Thread(
+            target=self._form_steps, args=(serial, formation, True, 0.0, needs_spread, list(final_altitudes)),
+            name="fleet-form-upright", daemon=True,
+        ).start()
+        return "upright"
+
+    def _form_steps(self, serial: int, formation: Behavior, level: bool, target: float, spread_first: bool,
+                    final: list[float] | None = None) -> None:
         try:
             if spread_first:
                 with self._lock:
@@ -434,8 +452,11 @@ class Fleet:
             with self._lock:
                 if self._plan_serial != serial:
                     return
-                self.altitudes = [target] * self.count
-            self._event(f"Formation arrived; bringing all drones to one height, {target:.0f} m.")
+                self.altitudes = list(final) if final is not None else [target] * self.count
+            if final is not None:
+                self._event("Formation arrived; standing it upright at heights " + ", ".join(f"{a:.1f}" for a in final) + " m.")
+            else:
+                self._event(f"Formation arrived; bringing all drones to one height, {target:.0f} m.")
         except Exception as exc:  # a plan must never take the control loop with it
             self._event(f"formation plan error: {exc!r}")
 

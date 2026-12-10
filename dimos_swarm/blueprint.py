@@ -41,6 +41,7 @@ from .modules import (
     GpsNavigationModule,
     OrbitModule,
     PlacesModule,
+    SimulatorModule,
     SwarmFleetModule,
 )
 from .rerun_view import swarm_rerun_config
@@ -76,7 +77,11 @@ How the swarm works:
 - swarm_formation holds a rigid shape (line, column, vee, echelon, ring, x). Move it with
   swarm_move and turn it with swarm_turn. With three drones, 'x' gives the centre and
   two arms; say so if the user asks for an X.
-- Every formation is either VERTICAL (each drone at its own height) or HORIZONTAL (all drones at
+- A formation can also be UPRIGHT: the shape stands in the air in one vertical plane facing a heading, like a
+  wall seen from the front. If the user wants a "vertical triangle", a shape "standing up", or one drone on top
+  of the others, call swarm_formation with plane='upright' (shape 'ring' makes a perfect triangle with three
+  drones, drone 1 on top). Do not ask the horizontal-or-vertical question for that. Tell them the heights used.
+  Otherwise, every formation is either VERTICAL (each drone at its own height) or HORIZONTAL (all drones at
   one height, flat when seen from above). The user chooses. If their message asks for a
   formation and does not say which, ask ONE short question before doing anything, in these words:
   "Horizontal or vertical?" (you may add a few words saying what each means). Then wait for the
@@ -154,9 +159,7 @@ def _agent_model() -> str | None:
     return None  # DimOS's own default model
 
 
-# The seven swarm modules. Only the first one talks to the drones.
-swarm_modules = (
-    SwarmFleetModule.blueprint(count=_COUNT, base_port=_BASE_PORT, max_range=_MAX_RANGE, simulation=_SIMULATION),
+_SKILL_MODULES = (
     FormationModule.blueprint(),
     FollowLeaderModule.blueprint(),
     AltitudeLayersModule.blueprint(),
@@ -164,6 +167,16 @@ swarm_modules = (
     GpsNavigationModule.blueprint(),
     PlacesModule.blueprint(places_file=os.environ.get("DIMOS_SWARM_PLACES_FILE", "")),
 )
+
+
+def _fleet(connect_wait_s: float = 0.0):  # type: ignore[no-untyped-def]
+    return SwarmFleetModule.blueprint(
+        count=_COUNT, base_port=_BASE_PORT, max_range=_MAX_RANGE, simulation=_SIMULATION, connect_wait_s=connect_wait_s
+    )
+
+
+# The seven swarm modules. Only the first one talks to the drones.
+swarm_modules = (_fleet(), *_SKILL_MODULES)
 
 # DimOS's viewer. `vis_module` returns the Rerun bridge when the viewer is "rerun" (the
 # default when Rerun is installed) and nothing at all for `dimos --viewer none`.
@@ -181,3 +194,48 @@ if os.environ.get("DIMOS_SWARM_MODEL_FIXTURE"):
 
 # The full thing: the modules, the skill server and an agent you can talk to.
 swarm_agentic = autoconnect(*swarm_modules, McpServer.blueprint(), Agent.blueprint(**_agent_settings), swarm_viewer)
+
+
+# ---- with the simulator started by DimOS ------------------------------------------------------------------
+def _env_float(name: str) -> float | None:
+    value = os.environ.get(name, "").strip()
+    return float(value) if value else None
+
+
+def _simulator(kind: str):  # type: ignore[no-untyped-def]
+    """The simulator module, set from the same environment variables the launch scripts read."""
+    return SimulatorModule.blueprint(
+        kind=kind,
+        count=_COUNT,
+        spacing=float(os.environ.get("SPACING", "3")),
+        headless=os.environ.get("HEADLESS", "") not in ("", "0"),
+        camera=os.environ.get("CAMERA", "none"),
+        world=os.environ.get("WORLD", "swarm_city"),
+        px4_dir=os.environ.get("PX4_DIR", ""),
+        home_lat=_env_float("PX4_HOME_LAT"),
+        home_lon=_env_float("PX4_HOME_LON"),
+        home_alt=_env_float("PX4_HOME_ALT"),
+    )
+
+
+# `dimos run dimos-px4-swarm.swarm-gazebo`: Gazebo with its 3D window, the drones in it, and the swarm. The fleet
+# waits up to five minutes for the drones to appear. Stopping DimOS stops Gazebo.
+swarm_gazebo = autoconnect(
+    _fleet(connect_wait_s=300.0), *_SKILL_MODULES, _simulator("gazebo"),
+    McpServer.blueprint(), Agent.blueprint(**_agent_settings), swarm_viewer,
+)
+
+
+# `dimos run dimos-px4-swarm.swarm-sim`: the same with PX4's own simulator (no 3D window), no agent: drive it with
+# `dimos mcp call`. The quickest way to see the whole chain, and what the tests use in place of Gazebo.
+swarm_sim = autoconnect(
+    _fleet(connect_wait_s=300.0), *_SKILL_MODULES, _simulator("sih"), McpServer.blueprint(), swarm_viewer,
+)
+
+
+# `dimos run dimos-px4-swarm.swarm-agentic-sim`: the agent with PX4's own simulator started by DimOS. This is what
+# `./scripts/agent.sh --auto` runs when Gazebo is not installed.
+swarm_agentic_sim = autoconnect(
+    _fleet(connect_wait_s=300.0), *_SKILL_MODULES, _simulator("sih"),
+    McpServer.blueprint(), Agent.blueprint(**_agent_settings), swarm_viewer,
+)

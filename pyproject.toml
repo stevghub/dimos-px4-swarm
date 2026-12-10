@@ -21,6 +21,9 @@ test = ["pytest>=7"]
 # After installing, `dimos list` shows these as dimos-px4-swarm.<name>.
 swarm-agentic = "dimos_swarm.blueprint:swarm_agentic"
 swarm-skills = "dimos_swarm.blueprint:swarm_skills"
+swarm-gazebo = "dimos_swarm.blueprint:swarm_gazebo"
+swarm-sim = "dimos_swarm.blueprint:swarm_sim"
+swarm-agentic-sim = "dimos_swarm.blueprint:swarm_agentic_sim"
 
 [tool.setuptools.packages.find]
 include = ["dimos_swarm*"]

@@ -39,6 +39,7 @@ from dimos.utils.logging_config import setup_logger
 
 from .. import altitude_layers, geo
 from ..behaviors import SHAPES, FollowLeader, Formation, GoHome, Hold, Orbit
+from ..behaviors.formation import upright_heights
 from ..behaviors.follow_leader import LAYOUTS
 from ..behaviors.orbit import MIN_RADIUS_M
 from ..fleet import Fleet, default_connections
@@ -49,6 +50,7 @@ logger = setup_logger()
 MIN_SPACING_M = 3.0
 MAX_SPACING_M = 50.0
 PLANES = {"vertical": False, "horizontal": True, "stacked": False, "level": True}   # name -> all at one height?
+UPRIGHT = ("upright", "wall")   # the shape stands in one vertical plane, facing the heading
 LEVEL_MIN_SPACING_M = 4.0   # at one height, drones closer than this risk the proximity safety stop
 CLEARANCE_M = 5.0        # the lowest drone stays at least this far above the tallest thing around
 MAX_TALLEST_M = 300.0
@@ -62,6 +64,7 @@ class SwarmFleetConfig(ModuleConfig):
     connections: list[str] = []       # explicit MAVLink links; overrides count/base_port
     max_speed: float = 4.0            # m/s, hard limit on how fast any drone is asked to move
     max_range: float = 1000.0         # m, nothing is sent further than this from the origin
+    connect_wait_s: float = 0.0       # keep trying to reach the drones this long (a simulator started with DimOS takes a while)
     simulation: bool = True           # a simulator cannot show the drones what is around them, so the user is asked
 
 
@@ -112,17 +115,23 @@ class SwarmFleetModule(Module):
 
     def _connect(self) -> None:
         links = list(self.config.connections) or default_connections(self.config.count, self.config.base_port)
-        fleet = Fleet(links, max_speed=self.config.max_speed)
-        ok, message = fleet.connect()
-        self._connect_message = message
-        if ok:
-            if getattr(self, "_tallest", None) is not None:
-                fleet.floor_m = self._tallest + CLEARANCE_M
-            self.fleet = fleet
-            logger.info(f"Swarm: {message}")
-        else:
+        deadline = time.monotonic() + max(0.0, float(self.config.connect_wait_s))
+        while True:
+            fleet = Fleet(links, max_speed=self.config.max_speed)
+            ok, message = fleet.connect()
+            self._connect_message = message
+            if ok:
+                if getattr(self, "_tallest", None) is not None:
+                    fleet.floor_m = self._tallest + CLEARANCE_M
+                self.fleet = fleet
+                logger.info(f"Swarm: {message}")
+                return
             fleet.close()
-            logger.error(f"Swarm: {message}")
+            if time.monotonic() >= deadline:
+                logger.error(f"Swarm: {message}")
+                return
+            self._connect_message = f"{message} Waiting for the simulator to start."
+            time.sleep(3.0)
 
     # ---- the Out streams --------------------------------------------------------
 
@@ -292,12 +301,15 @@ class SwarmFleetModule(Module):
         if not MIN_SPACING_M <= spacing <= MAX_SPACING_M:
             return f"Refused: spacing must be {MIN_SPACING_M:g} to {MAX_SPACING_M:g} m."
         plane = str(plane).strip().lower()
+        if plane in UPRIGHT:
+            return self._formation_upright(shape, float(spacing), float(heading), float(altitude))
         if plane not in PLANES:
             return (
                 "Refused: ask the user first: horizontal or vertical? HORIZONTAL means all drones at one "
                 "height, spread out flat (the shape is seen from above). VERTICAL means each drone at its own "
                 "height (the shape is seen from the side). Then call swarm_formation again with "
-                "plane='horizontal' or plane='vertical'."
+                "plane='horizontal' or plane='vertical'. If the user wants the shape standing up in the air "
+                "like a wall (a triangle with one drone on top), that is plane='upright': no question needed."
             )
         if altitude and not altitude_layers.MIN_ALTITUDE_M <= altitude <= altitude_layers.MAX_ALTITUDE_M:
             return f"Refused: altitude must be {altitude_layers.MIN_ALTITUDE_M:g} to {altitude_layers.MAX_ALTITUDE_M:g} m."
@@ -318,6 +330,32 @@ class SwarmFleetModule(Module):
             f"Forming '{shape}', horizontal (all at one height), with {spacing:g} m spacing, facing {heading % 360:.0f}. The drones fly to their "
             "places at separate heights first and come to one height once everyone has arrived, so this takes "
             "a little longer. Other commands can be given meanwhile and cancel the levelling."
+        )
+
+    def _formation_upright(self, shape: str, spacing: float, heading: float, altitude: float) -> str:
+        """A shape standing in one vertical plane facing `heading`: heights from the shape, nobody ahead or behind."""
+        assert self.fleet is not None
+        if spacing < LEVEL_MIN_SPACING_M:
+            return (
+                f"Refused: an upright formation needs at least {LEVEL_MIN_SPACING_M:g} m between drones, because drones "
+                "at the same height (the base) come within about 2 m of the proximity safety stop."
+            )
+        ups = upright_heights(shape, self.fleet.count, spacing)
+        if altitude and not altitude_layers.MIN_ALTITUDE_M <= altitude <= altitude_layers.MAX_ALTITUDE_M:
+            return f"Refused: altitude must be {altitude_layers.MIN_ALTITUDE_M:g} to {altitude_layers.MAX_ALTITUDE_M:g} m."
+        base = altitude or max(altitude_layers.MIN_ALTITUDE_M + 1.0, min(self.fleet.altitudes))
+        low = self._clearance_problem(base)
+        if low:
+            return low
+        final = [round(base + u, 2) for u in ups]
+        if max(final) > altitude_layers.MAX_ALTITUDE_M:
+            return (f"Refused: standing upright the top drone would be at {max(final):g} m, above the "
+                    f"{altitude_layers.MAX_ALTITUDE_M:g} m ceiling. Give a lower altitude or a smaller spacing.")
+        self.fleet.form_upright(Formation(shape, spacing, heading, upright=True), final)
+        return (
+            f"Forming '{shape}' standing upright, facing {heading % 360:.0f}, {spacing:g} m spacing: all drones in one vertical plane, "
+            f"heights {', '.join(f'{a:g}' for a in final)} m (drone 1 is drone number 1 in that list). The drones fly to their places "
+            "at separate heights first and go to these heights once everyone has arrived, so this takes a little longer."
         )
 
     @rpc

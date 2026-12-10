@@ -1,0 +1,117 @@
+<?xml version="1.0" ?>
+<!-- Made by scripts/make_world.py from dimos_swarm/gazebo_world.py. Edit the buildings there, not here. -->
+<sdf version='1.9'>
+  <world name='swarm_city'>
+    <physics type='ode'>
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6.0e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type='adiabatic'/>
+    <scene>
+      <grid>false</grid>
+      <ambient>0.4 0.4 0.4 1</ambient>
+      <background>0.7 0.8 0.9 1</background>
+      <shadows>true</shadows>
+    </scene>
+    <plugin filename='gz-sim-physics-system' name='gz::sim::systems::Physics'/>
+    <plugin filename='gz-sim-user-commands-system' name='gz::sim::systems::UserCommands'/>
+    <plugin filename='gz-sim-scene-broadcaster-system' name='gz::sim::systems::SceneBroadcaster'/>
+    <plugin filename='gz-sim-contact-system' name='gz::sim::systems::Contact'/>
+    <plugin filename='gz-sim-imu-system' name='gz::sim::systems::Imu'/>
+    <plugin filename='gz-sim-air-pressure-system' name='gz::sim::systems::AirPressure'/>
+    <plugin filename='gz-sim-apply-link-wrench-system' name='gz::sim::systems::ApplyLinkWrench'/>
+    <plugin filename='gz-sim-navsat-system' name='gz::sim::systems::NavSat'/>
+    <plugin filename='gz-sim-magnetometer-system' name='gz::sim::systems::Magnetometer'/>
+    <plugin filename='gz-sim-sensors-system' name='gz::sim::systems::Sensors'>
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.3979710</latitude_deg>
+      <longitude_deg>8.5461640</longitude_deg>
+      <elevation>489.40</elevation>
+    </spherical_coordinates>
+    <light name='sun' type='directional'>
+      <pose>0 0 100 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <intensity>1</intensity>
+      <direction>-0.5 0.1 -0.9</direction>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <specular>0.3 0.3 0.3 1</specular>
+    </light>
+    <model name='ground_plane'>
+      <static>true</static>
+      <link name='link'>
+        <collision name='collision'><geometry><plane><normal>0 0 1</normal><size>400 400</size></plane></geometry></collision>
+        <visual name='visual'>
+          <geometry><plane><normal>0 0 1</normal><size>400 400</size></plane></geometry>
+          <material><ambient>0.45 0.55 0.4 1</ambient><diffuse>0.45 0.55 0.4 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='tower_a'>
+      <static>true</static>
+      <pose>0 60 21 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><box><size>20 20 42</size></box></geometry></collision>
+        <visual name='visual'><geometry><box><size>20 20 42</size></box></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='tower_b'>
+      <static>true</static>
+      <pose>-45 40 14 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><box><size>25 15 28</size></box></geometry></collision>
+        <visual name='visual'><geometry><box><size>25 15 28</size></box></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='block_c'>
+      <static>true</static>
+      <pose>50 35 9 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><box><size>30 30 18</size></box></geometry></collision>
+        <visual name='visual'><geometry><box><size>30 30 18</size></box></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='low_d'>
+      <static>true</static>
+      <pose>25 90 6 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><box><size>15 15 12</size></box></geometry></collision>
+        <visual name='visual'><geometry><box><size>15 15 12</size></box></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='tower_e'>
+      <static>true</static>
+      <pose>-30 95 17.5 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><box><size>18 18 35</size></box></geometry></collision>
+        <visual name='visual'><geometry><box><size>18 18 35</size></box></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name='radio_mast'>
+      <static>true</static>
+      <pose>70 -40 27.5 0 0 0</pose>
+      <link name='link'>
+        <collision name='collision'><geometry><cylinder><radius>0.75</radius><length>55</length></cylinder></geometry></collision>
+        <visual name='visual'><geometry><cylinder><radius>0.75</radius><length>55</length></cylinder></geometry>
+          <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

@@ -39,6 +39,23 @@ Both blueprints also include DimOS's own viewer modules (`RerunBridgeModule`, `R
 
 Only `SwarmFleetModule` talks to the drones. The others send it commands by RPC (through `SwarmFleetSpec`) and read the swarm's state from its `swarm_state` stream. It works for 1 to 10 drones; three is the default.
 
+## The city world, for Gazebo
+
+`worlds/swarm_city.sdf` is a Gazebo world with six buildings around the start point, made for this swarm: five
+blocks and towers (12 to 42 m), and a thin radio mast, 55 m, south-east of the start. The mast is the tallest thing
+and the trap: a person who only looks at the towers ahead would say 42 m and fly at 47 m into it.
+`./scripts/sim_gazebo.sh` loads it by default (`WORLD=default` for PX4's own empty world) by copying the file into
+PX4's `Tools/simulation/gz/worlds` and setting `PX4_GZ_WORLD`. The building list lives in one place,
+`dimos_swarm/gazebo_world.py` (`swarm_city()`); `python scripts/make_world.py` writes the SDF from it, and a test fails
+if the committed file is out of date. The same module reads any world file back and answers "what is the tallest
+point" (`SimulatorModule.simulator_world`, which the agent can offer as the suggestion for
+`swarm_set_tallest_point`; the answer is still yours) and "does this path clear the buildings".
+
+`python scripts/world_flight.py` flies the swarm in whatever simulator is up (with PX4's own, which is the default, the buildings are not there to be hit, so it checks the track against where they are): climb to tallest + 5 m, one lap round
+the 42 m tower, home, land, with every reported position checked against the buildings. **Not verified in Gazebo:**
+the world file was written without a Gazebo to load it in (compare with `default.sdf` in your PX4 tree if it will
+not load), and `world_flight.py` has been run on PX4's SIH, where the buildings are not there to be hit.
+
 ## Status: what has and has not been tested
 
 Tested on 8 December 2026 against **real PX4** (main, commit `6bd500ab`) running PX4's built-in simulator (SIH), and **DimOS** main (commit `5d91102`). See `docs/TEST_REPORT.md` for every number.
@@ -63,6 +80,8 @@ Tested on 8 December 2026 against **real PX4** (main, commit `6bd500ab`) running
 | Gazebo (`scripts/sim_gazebo.sh`) | **Not verified here.** An earlier version of this launcher started three `gz_x500` on WSL, but drone 1's offboard link gave no heartbeat there and the cause was never found |
 | QGroundControl itself showing three vehicles | **Partly seen** on the Aorus in test 001: vehicles 1 and 2 are visible in the screenshot; vehicle 3 is not shown in it. The port check above is the other evidence |
 | `scripts/add_building.sh` | **Not verified** |
+| `worlds/swarm_city.sdf` loading in Gazebo | **Not verified.** No Gazebo was available. The file parses as XML and matches its generator |
+| The swarm's planned paths (layers, orbit, way home) against the world's buildings | **Verified** by unit tests (`tests/test_gazebo_world.py`), geometry only |
 | Real aircraft | **Not for real aircraft.** See Safety |
 
 Known behaviour, measured: after a long leg at full speed (4 m/s) the drones run 1.4 to 1.6 m past the stop point and take about 10 s to settle back onto it. After a 29 m formation move at 2.5 m/s it is about 0.8 m. The cause was not pinned down; sending position later than acceleration to allow for tilt lag was tried and made no difference. "Arrived" therefore means close **and** stopped for a full second, never just close.
@@ -92,6 +111,22 @@ tar xzf dimos-px4-swarm.tar.gz -C ~ && cd ~/dimos-px4-swarm      # or git clone
 
 Paths can be overridden with `PX4_DIR` and `DIMOS_VENV`.
 
+## Let DimOS start the simulator
+
+`./scripts/agent.sh --auto` is the one to use for every trial. It starts DimOS and, with it, **PX4's own simulator**
+(SIH: three drones, no 3D window) and the agent, and the swarm waits for the drones to appear. Stopping DimOS stops
+the simulator too. It first asks where on the map to start (a city, an address or latitude, longitude). Gazebo is not
+used, even when it is installed. It is the `SimulatorModule` (`dimos_swarm/modules/simulator_module.py`), which runs
+`scripts/sim_sih.sh` for as long as DimOS runs, so it takes the same settings: `COUNT`, `SPACING`, `PX4_DIR` and the
+start point `PX4_HOME_LAT`, `PX4_HOME_LON`. `./scripts/agent.sh --sim` is the same with no LLM, driven by
+`./scripts/agent.sh call`.
+
+Gazebo is optional and unverified: `./scripts/agent.sh --gazebo` starts it (`kind="gazebo"` on the module) with the
+settings `HEADLESS=1`, `CAMERA=down`, `WORLD` and `PX4_HOME_LAT/LON/ALT`. Nothing in the default path needs it.
+
+Any other blueprint can add the module the same way: `SimulatorModule.blueprint(count=3)` beside a
+`SwarmFleetModule.blueprint(connect_wait_s=300)`. It starts only the simulators in `scripts/` (SIH by default, or Gazebo with PX4). It cannot put Gazebo into DimOS's MuJoCo simulations (Unitree, arms): those robots' models live in MuJoCo.
+
 ## Simulation: the tallest point
 
 The drones in a simulator cannot see buildings, trees or hills, so the swarm knows it is a simulation
@@ -112,9 +147,12 @@ One terminal each, in this order.
 python scripts/check_links.py   # 3. optional: confirm the plumbing (close QGC first for this one)
 ```
 
-`sim_sih.sh` asks where on the map the drones should start. Paste `latitude, longitude` (in Google Maps,
-right-click a spot and click the numbers to copy them), or press Enter to reuse the last one you chose
-(Zurich the first time). Start it near the addresses you want to fly to, so that they are in range.
+`sim_sih.sh` asks where on the map the drones should start. Type a city or an address (`Golden Gate Bridge`,
+`1 Market St, San Francisco`), or paste `latitude, longitude` (in Google Maps, right-click a spot and click the
+numbers to copy them). A name is looked up the way the swarm looks places up (your place book, then Google Maps if
+`GOOGLE_MAPS_API_KEY` is set, then OpenStreetMap) and it shows what it matched, so you can say no if it found the
+wrong place. Press Enter to reuse the last start point (Zurich the first time). Start near the addresses you want
+to fly to, so that they are in range.
 To skip the question, give the place up front (this also sets the height above sea level):
 
 ```bash
@@ -248,11 +286,20 @@ change.
 
 ## Horizontal or vertical
 
-Every formation is one of:
+Every formation is one of three:
 
 - **vertical**: each drone at its own height (10, 13, 16 m by default). Seen from the side it is a staircase; crossing
   paths pass over and under each other.
 - **horizontal**: all drones at one height, so the shape is flat when seen from above.
+
+- **upright**: the shape stands in the air in ONE vertical plane facing a heading, like a wall seen from the front.
+  Each shape slot's "forward" becomes height, its "right" stays sideways, and nothing is ahead of or behind anything
+  else. `ring` with three drones is a perfect equilateral triangle with drone 1 on top
+  (`swarm_formation shape=ring spacing=6 heading=0 plane=upright`; `wall` is another word for it). It needs 4 m or more
+  between drones, since the two base drones share a height. `altitude` is the height of the base, and the drones fly
+  to their places at separate heights first and go to the final heights once everyone has arrived. Turning
+  (`swarm_turn`) swings the plane round the middle. `tests/flight/upright_triangle.py` measures the plane and sides in flight.
+  If you ask for a "vertical triangle" or a shape "standing up", the agent uses this without asking.
 
 When you ask for a formation without saying which, the agent asks: *"Horizontal or vertical?"* This is also enforced
 in code: `swarm_formation` refuses until `plane` is `vertical` or `horizontal` ("stacked" and "level" are accepted as
@@ -382,11 +429,13 @@ Positions are metres north and east of where drone 1 took off. Headings are comp
 ## Tests
 
 ```bash
-~/dimos/.venv/bin/python -m pytest          # 223 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
+~/dimos/.venv/bin/python -m pytest          # 291 tests, most of them on the core; the rest on the DimOS layer, the Rerun view and the building lookup
 python scripts/swarm_demo.py                # flight test, simulator running
+python scripts/world_flight.py              # climb over the world's tallest point, circle a tower, land; positions checked against the buildings
 python scripts/swarm_demo.py --count 5      # the same with five drones (start the simulator with COUNT=5)
 python tests/flight/follow_path.py          # followers fly the leader's path through a corner, simulator running
 python tests/flight/safety_stop.py          # separation stop, simulator running
+python tests/flight/upright_triangle.py     # three drones stand up as a perfect triangle in one vertical plane; plane and sides measured
 python tests/flight/lost_link.py            # kills one autopilot in flight; restart the simulator afterwards
 ```
 

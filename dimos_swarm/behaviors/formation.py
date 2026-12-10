@@ -15,6 +15,11 @@ Shapes (all work for any number of drones):
   x        drone 1 in the centre, the rest along four diagonal arms.
            A full X needs five drones. With three you get the centre and the
            two front arms.
+
+Upright: the same shapes standing in the air instead of lying flat. Each slot's "forward"
+becomes height above the centre and its "right" stays sideways, so every drone sits in ONE
+vertical plane facing the heading (none ahead of or behind another). Three drones in a
+ring make an equilateral triangle with drone 1 on top.
 """
 from __future__ import annotations
 
@@ -68,6 +73,13 @@ def shape_slots(shape: str, count: int, spacing: float) -> list[tuple[float, flo
     return [(f - mean_fwd, r - mean_right) for f, r in slots]
 
 
+def upright_heights(shape: str, count: int, spacing: float) -> list[float]:
+    """Metres above the lowest drone for each drone, when the shape stands upright (lowest is 0)."""
+    ups = [forward for forward, _ in shape_slots(shape, count, spacing)]
+    low = min(ups)
+    return [u - low for u in ups]
+
+
 class Formation(Behavior):
     name = "formation"
 
@@ -78,8 +90,10 @@ class Formation(Behavior):
         heading: float = 0.0,
         center: tuple[float, float] | None = None,
         speed: float = 2.5,
+        upright: bool = False,
     ) -> None:
         self.shape = shape
+        self.upright = upright          # slots stand in one vertical plane; heights come from the fleet's altitudes
         self.spacing = spacing
         self.heading = heading % 360.0
         self.speed = speed
@@ -128,7 +142,8 @@ class Formation(Behavior):
         self._center_speed = step / dt if dt > 0 else 0.0
         out = []
         for i, (forward, right) in enumerate(self._slots):
-            off_north, off_east = geo.rotate_to_north_east(forward, right, self.heading)
+            # Upright: "forward" is height (the fleet's altitudes carry it), so nothing is ahead or behind.
+            off_north, off_east = geo.rotate_to_north_east(0.0 if self.upright else forward, right, self.heading)
             out.append(
                 Target(
                     self.center[0] + off_north,
@@ -146,6 +161,6 @@ class Formation(Behavior):
 
     def describe(self) -> str:
         return (
-            f"formation '{self.shape}', {self.spacing:g} m spacing, heading {self.heading:.0f}, "
+            f"formation '{self.shape}'{' standing upright' if self.upright else ''}, {self.spacing:g} m spacing, heading {self.heading:.0f}, "
             f"centre {self.center[0]:+.1f} m north {self.center[1]:+.1f} m east"
         )
