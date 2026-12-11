@@ -36,6 +36,9 @@ SHAPES = ("line", "column", "vee", "echelon", "ring", "x")
 
 _DIAGONAL = math.sqrt(0.5)  # 45 degrees: equal parts forward and sideways
 
+MAX_TURN_DEG_S = 30.0   # how fast the shape swings round its centre
+TURN_EDGE_SPEED = 2.0   # m/s: how fast the outermost drone's slot may travel while the shape turns
+
 
 def shape_slots(shape: str, count: int, spacing: float) -> list[tuple[float, float]]:
     """(forward, right) offset in metres for each drone, for a formation facing forward."""
@@ -103,9 +106,13 @@ class Formation(Behavior):
         self.center = (0.0, 0.0)        # where the formation centre is now
         self.center_goal = (0.0, 0.0)   # where it has been asked to go
         self._slots: list[tuple[float, float]] = []
+        self._heading_now = self.heading   # the angle the slots are drawn at; it swings toward `heading`
+        self._radius = 0.0                 # furthest slot from the centre, metres
 
     def start(self, fleet: Fleet) -> None:
         self._slots = shape_slots(self.shape, fleet.count, self.spacing)
+        self._heading_now = self.heading
+        self._radius = max((abs(r) if self.upright else math.hypot(f, r)) for f, r in self._slots)
         if self._given_center is not None:
             self.center = self._given_center
         else:
@@ -140,10 +147,16 @@ class Formation(Behavior):
             self.center = (self.center[0] + d_north / dist * step, self.center[1] + d_east / dist * step)
             vel_north, vel_east = d_north / dist * step / dt, d_east / dist * step / dt
         self._center_speed = step / dt if dt > 0 else 0.0
+        # Turn the shape as a rigid body: the slots swing round the centre along arcs. Jumping them to the
+        # new angle would send each drone straight across the shape, through the others, for a big turn.
+        gap = geo.wrap_180(self.heading - self._heading_now)
+        if abs(gap) > 1e-9:
+            rate = MAX_TURN_DEG_S if self._radius < 1e-6 else min(MAX_TURN_DEG_S, math.degrees(TURN_EDGE_SPEED / self._radius))
+            self._heading_now = (self._heading_now + max(-rate * dt, min(rate * dt, gap))) % 360.0
         out = []
         for i, (forward, right) in enumerate(self._slots):
             # Upright: "forward" is height (the fleet's altitudes carry it), so nothing is ahead or behind.
-            off_north, off_east = geo.rotate_to_north_east(0.0 if self.upright else forward, right, self.heading)
+            off_north, off_east = geo.rotate_to_north_east(0.0 if self.upright else forward, right, self._heading_now)
             out.append(
                 Target(
                     self.center[0] + off_north,
@@ -157,7 +170,8 @@ class Formation(Behavior):
         return out
 
     def at_rest(self) -> bool:
-        return math.hypot(self.center_goal[0] - self.center[0], self.center_goal[1] - self.center[1]) < 0.05
+        arrived = math.hypot(self.center_goal[0] - self.center[0], self.center_goal[1] - self.center[1]) < 0.05
+        return arrived and abs(geo.wrap_180(self.heading - self._heading_now)) < 0.5
 
     def describe(self) -> str:
         return (

@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import queue
 import threading
+from collections import deque
 import time
 from dataclasses import dataclass, field
 
@@ -120,7 +121,10 @@ class Px4Link:
         self.target_component = 1
         self._mav: mavutil.mavfile | None = None
         self._outbox: queue.Queue[_PendingCommand] = queue.Queue()
-        self._waiting: dict[int, _PendingCommand] = {}
+        # Commands sent and not yet answered, oldest first, per MAVLink command id. Two callers may ask for
+        # the same command (two LAND requests), so an id maps to a queue, not a single entry.
+        self._waiting: dict[int, deque[_PendingCommand]] = {}
+        self._waiting_lock = threading.Lock()
         self._last_heartbeat_sent = 0.0
         self.last_status_text = ""
 
@@ -190,12 +194,16 @@ class Px4Link:
             elif kind == "STATUSTEXT":
                 self.last_status_text = str(msg.text)
             elif kind == "COMMAND_ACK":
-                pending = self._waiting.get(msg.command)
                 # "in progress" is not a final answer; keep waiting for the real one.
-                if pending is not None and msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
-                    pending.result = msg.result
-                    pending.done.set()
-                    del self._waiting[msg.command]
+                if msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+                    with self._waiting_lock:
+                        queue_ = self._waiting.get(msg.command)
+                        pending = queue_.popleft() if queue_ else None
+                        if queue_ is not None and not queue_:
+                            del self._waiting[msg.command]
+                    if pending is not None:
+                        pending.result = msg.result
+                        pending.done.set()
 
         # Send whatever other threads queued.
         while True:
@@ -203,7 +211,8 @@ class Px4Link:
                 pending = self._outbox.get_nowait()
             except queue.Empty:
                 break
-            self._waiting[pending.command] = pending
+            with self._waiting_lock:
+                self._waiting.setdefault(pending.command, deque()).append(pending)
             p = pending.params + (0.0,) * (7 - len(pending.params))
             self._mav.mav.command_long_send(self.target_system, self.target_component, pending.command, 0, *p[:7])
 
@@ -264,7 +273,12 @@ class Px4Link:
         pending = _PendingCommand(command, tuple(float(p) for p in params))
         self._outbox.put(pending)
         if not pending.done.wait(timeout):
-            self._waiting.pop(command, None)
+            with self._waiting_lock:    # forget only this request, never another caller's
+                queue_ = self._waiting.get(command)
+                if queue_ is not None and pending in queue_:
+                    queue_.remove(pending)
+                    if not queue_:
+                        del self._waiting[command]
             return False, "no answer from PX4"
         accepted = pending.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
         return accepted, _ACK_NAMES.get(pending.result, f"result {pending.result}")

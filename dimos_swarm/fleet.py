@@ -642,7 +642,17 @@ class Fleet:
             return
         with self._lock:
             if self.behavior is not None:
-                self._last_targets = self.behavior.targets(self, dt)
+                try:
+                    self._last_targets = self.behavior.targets(self, dt)
+                except Exception as exc:
+                    # A behaviour that fails must not silence the drones or the safety check:
+                    # hold where the drones really are and say so once.
+                    failed = self.behavior.name
+                    stop = Hold(use_actual_position=True)
+                    stop.safety = True  # type: ignore[attr-defined]
+                    stop.name = "hold (behaviour error)"
+                    self._apply_behavior(stop)
+                    self._event(f"BEHAVIOUR ERROR in '{failed}': {exc!r}. Holding position.")
             targets = self._last_targets
             for i, ref in enumerate(self.refs):
                 if not ref.streaming:
